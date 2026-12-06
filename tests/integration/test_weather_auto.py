@@ -3,6 +3,7 @@ replaced by an httpx MockTransport), failures, and the scheduler's timing."""
 from datetime import date, datetime, timedelta
 
 import httpx
+import sqlalchemy as sa
 
 from backend.db.engine import async_session_factory
 from backend.db.models import DailyArchive
@@ -87,7 +88,7 @@ class TestRun:
         })
 
         calls: list = []
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         await weather_refresh.execute_locked(today=TODAY, transport=_fake_open_meteo(calls))
 
         st = (await admin_client.get("/weather/auto")).json()
@@ -121,7 +122,7 @@ class TestRun:
 
         def refuse(request):
             return httpx.Response(400, json={"error": True, "reason": "end_date out of range"})
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         await weather_refresh.execute_locked(today=TODAY, transport=httpx.MockTransport(refuse))
         st = (await admin_client.get("/weather/auto")).json()
         assert st["status"] == "error"
@@ -133,16 +134,16 @@ class TestRun:
 
         def offline(request):
             raise httpx.ConnectError("no route to host")
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         await weather_refresh.execute_locked(today=TODAY, transport=httpx.MockTransport(offline))
         st = (await admin_client.get("/weather/auto")).json()
         assert st["status"] == "error"
         assert "ConnectError" in st["error"]
 
     async def test_a_running_job_cannot_be_started_twice(self, admin_client):
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         assert (await admin_client.post("/weather/auto/run")).status_code == 409
-        assert not await weather_refresh.acquire()
+        assert not await weather_refresh.acquire(trigger="manual")
 
 
 class TestRetries:
@@ -167,7 +168,7 @@ class TestRetries:
                 refused["n"] += 1
                 return httpx.Response(429, json={"error": True, "reason": "The service is overloaded"})
             return good.handler(request)
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         await weather_refresh.execute_locked(today=TODAY, transport=httpx.MockTransport(flaky))
         st = (await admin_client.get("/weather/auto")).json()
         assert st["status"] == "done", st
@@ -178,7 +179,7 @@ class TestRetries:
 
         def busy(request):
             return httpx.Response(400, json={"error": True, "reason": "The service is overloaded"})
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         await weather_refresh.execute_locked(today=TODAY, transport=httpx.MockTransport(busy))
         st = (await admin_client.get("/weather/auto")).json()
         assert st["status"] == "error"
@@ -190,11 +191,22 @@ class TestRetries:
 
         def bad(request):
             return httpx.Response(400, json={"error": True, "reason": "Parameter 'latitude' is out of range"})
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(trigger="manual")
         await weather_refresh.execute_locked(today=TODAY, transport=httpx.MockTransport(bad))
         st = (await admin_client.get("/weather/auto")).json()
         assert st["status"] == "error" and "out of range" in st["error"]
         assert [w for w in waits if w > weather_refresh.REQUEST_PAUSE_SEC] == []
+
+
+SLOT = {"trigger": "auto", "new_cycle": True}
+RETRY = {"trigger": "auto", "new_cycle": False}
+
+
+async def _job(**cols):
+    sets = ", ".join(f"{k} = :{k}" for k in cols)
+    async with async_session_factory() as session:
+        await session.execute(sa.text(f"UPDATE weather_job SET {sets} WHERE id = 1"), cols)
+        await session.commit()
 
 
 class TestSchedule:
@@ -202,8 +214,8 @@ class TestSchedule:
         await admin_client.put("/weather/auto", json={"auto_enabled": True, "refresh_time": time})
         started = []
 
-        async def fake_start():
-            started.append(True)
+        async def fake_start(**kwargs):
+            started.append(kwargs)
             return True
         monkeypatch.setattr(weather_refresh, "start_in_background", fake_start)
         return started
@@ -218,11 +230,167 @@ class TestSchedule:
         slot = (datetime.now() - timedelta(minutes=5)).strftime("%H:%M")
         started = await self._armed(admin_client, monkeypatch, slot)
         await scheduler_runner.maybe_refresh_weather()
-        assert started == [True]
+        assert started == [SLOT]
         # The run has started since the slot: nothing more is due today.
-        assert await weather_refresh.acquire()
+        assert await weather_refresh.acquire(**SLOT)
         await scheduler_runner.maybe_refresh_weather()
-        assert started == [True]
+        assert started == [SLOT]
+
+    async def _failed(self, admin_client, monkeypatch, ago: timedelta, trigger="auto", failed=1):
+        """Armed with today's slot already served by a run that failed `ago`
+        before now (`ago` well under 3 h), so only the retry rule can start
+        anything. The slot is ~3 h back, across midnight too."""
+        now = datetime.now()
+        started = await self._armed(admin_client, monkeypatch, (now - timedelta(hours=3)).strftime("%H:%M"))
+        await _job(status="error", error="boom", started_at=now - ago - timedelta(minutes=1),
+                   finished_at=now - ago, trigger=trigger, failed_attempts=failed)
+        return started
+
+    async def test_a_scheduled_failure_is_retried_after_an_hour(self, admin_client, monkeypatch):
+        started = await self._failed(admin_client, monkeypatch, timedelta(minutes=61))
+        st = (await admin_client.get("/weather/auto")).json()
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("error", "auto", 1)
+        assert datetime.fromisoformat(st["next_retry_at"]) <= datetime.now()
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == [RETRY]
+
+    async def test_not_retried_before_the_hour(self, admin_client, monkeypatch):
+        started = await self._failed(admin_client, monkeypatch, timedelta(minutes=10))
+        st = (await admin_client.get("/weather/auto")).json()
+        retry = datetime.fromisoformat(st["next_retry_at"])
+        assert datetime.now() < retry <= datetime.fromisoformat(st["next_run_at"])
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == []
+
+    async def test_no_retry_when_off(self, admin_client, monkeypatch):
+        started = await self._failed(admin_client, monkeypatch, timedelta(minutes=61))
+        await admin_client.put("/weather/auto", json={"auto_enabled": False})
+        st = (await admin_client.get("/weather/auto")).json()
+        assert st["next_retry_at"] is None and st["next_run_at"] is None
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == []
+
+    async def test_a_manual_failure_is_not_retried(self, admin_client, monkeypatch):
+        started = await self._failed(admin_client, monkeypatch, timedelta(minutes=61),
+                                     trigger="manual", failed=0)
+        st = (await admin_client.get("/weather/auto")).json()
+        assert st["status"] == "error" and st["next_retry_at"] is None
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == []
+
+    async def test_the_third_failure_waits_for_the_next_slot(self, admin_client, monkeypatch):
+        started = await self._failed(admin_client, monkeypatch, timedelta(minutes=61),
+                                     failed=weather_refresh.MAX_FAILED_ATTEMPTS)
+        st = (await admin_client.get("/weather/auto")).json()
+        assert st["failed_attempts"] == 3 and st["next_retry_at"] is None
+        assert datetime.fromisoformat(st["next_run_at"]) > datetime.now()
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == []
+
+    async def test_the_next_slot_starts_a_fresh_cycle(self, admin_client, monkeypatch):
+        now = datetime.now()
+        started = await self._armed(admin_client, monkeypatch, (now - timedelta(minutes=5)).strftime("%H:%M"))
+        # Yesterday's cycle used up its attempts.
+        await _job(status="error", error="boom", trigger="auto", failed_attempts=3,
+                   started_at=now - timedelta(hours=23), finished_at=now - timedelta(hours=22))
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == [SLOT]
+        assert await weather_refresh.acquire(**SLOT)
+        st = (await admin_client.get("/weather/auto")).json()
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("running", "auto", 0)
+
+    async def test_a_dead_scheduled_run_counts_and_is_retried(self, admin_client, monkeypatch):
+        now = datetime.now()
+        started = await self._armed(admin_client, monkeypatch, (now - timedelta(hours=3)).strftime("%H:%M"))
+        assert await weather_refresh.acquire(**SLOT)
+        # Silent past the stale limit and started over an hour ago.
+        async with async_session_factory() as session:
+            await session.execute(sa.text(
+                "UPDATE weather_job SET started_at = :s, "
+                "updated_at = now() - make_interval(secs => :stale + 60) WHERE id = 1"
+            ), {"s": now - timedelta(minutes=70), "stale": weather_refresh.STALE_SECONDS})
+            await session.commit()
+        st = (await admin_client.get("/weather/auto")).json()
+        assert st["status"] == "error" and st["finished_at"] is None
+        assert st["failed_attempts"] == 1 and st["next_retry_at"] is not None
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == [RETRY]
+        # The retry taking the lock over stores the dead attempt.
+        assert await weather_refresh.acquire(**RETRY)
+        st = (await admin_client.get("/weather/auto")).json()
+        assert (st["status"], st["failed_attempts"]) == ("running", 1)
+
+
+class TestFinalizeIdentity:
+    async def test_a_woken_run_does_not_overwrite_its_successor(self, admin_client):
+        """A run that hung past STALE_SECONDS lost its lock; when it wakes up
+        and finalizes, the run that took over stays untouched."""
+        old = await weather_refresh.acquire(**SLOT)
+        assert old is not None
+        await _job(failed_attempts=1)  # say the cycle already had a failure
+        async with async_session_factory() as session:
+            await session.execute(sa.text(
+                "UPDATE weather_job SET updated_at = now() - make_interval(secs => :s) WHERE id = 1"
+            ), {"s": weather_refresh.STALE_SECONDS + 60})
+            await session.commit()
+        new = await weather_refresh.acquire(**RETRY)
+        assert new is not None and new != old
+        st = await weather_refresh.read_status()
+        assert (st["status"], st["failed_attempts"]) == ("running", 2)  # the dead one counted
+
+        await weather_refresh._finalize("error", "late", None, old)
+        st = await weather_refresh.read_status()
+        assert (st["status"], st["error"], st["failed_attempts"]) == ("running", None, 2)
+        assert st["started_at"] == new
+
+        await weather_refresh._finalize("done", None, "ok", new)
+        st = await weather_refresh.read_status()
+        assert (st["status"], st["result"], st["failed_attempts"]) == ("done", "ok", 0)
+
+    async def test_execute_locked_without_identity_finalizes_its_own_run(self, admin_client):
+        assert await weather_refresh.acquire(trigger="manual")
+        await weather_refresh.execute_locked(today=TODAY, transport=_fake_open_meteo([]))
+        st = await weather_refresh.read_status()
+        assert st["status"] == "done", st
+
+
+class TestAttemptCounter:
+    """The counter as the real runs move it (Open-Meteo mocked)."""
+
+    async def _run(self, transport, **trigger):
+        assert await weather_refresh.acquire(**trigger)
+        await weather_refresh.execute_locked(today=TODAY, transport=transport)
+        return await weather_refresh.read_status()
+
+    async def test_auto_failures_count_manual_failures_do_not_successes_reset(
+            self, admin_client, seed_topology, monkeypatch):
+        await _archive(seed_topology["line1"], [TODAY - timedelta(days=15)])
+        await _point(admin_client, seed_topology["branch"], "A")
+
+        async def no_wait(sec):
+            pass
+        monkeypatch.setattr(weather_refresh, "_sleep", no_wait)
+
+        def offline(request):
+            raise httpx.ConnectError("no route to host")
+        down = httpx.MockTransport(offline)
+        up = _fake_open_meteo([])
+
+        st = await self._run(down, **SLOT)
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("error", "auto", 1)
+        st = await self._run(down, **RETRY)
+        assert st["failed_attempts"] == 2
+        st = await self._run(down, trigger="manual")
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("error", "manual", 2)
+        st = await self._run(up, trigger="manual")  # a manual success cancels the retry
+        assert (st["status"], st["failed_attempts"], st["next_retry_at"]) == ("done", 0, None)
+        st = await self._run(down, **RETRY)
+        assert st["failed_attempts"] == 1
+        st = await self._run(up, **RETRY)
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("done", "auto", 0)
+        st = await self._run(down, **RETRY)
+        st = await self._run(down, **SLOT)  # a new slot starts over
+        assert st["failed_attempts"] == 1
 
 
 def test_plan_requests_groups_by_ten_and_cuts_by_year():
@@ -248,3 +416,121 @@ def test_one_old_gap_is_its_own_small_request():
         {"kind": "daily", "indexes": [0], "start": date(2025, 3, 10), "end": date(2025, 3, 10)},
         {"kind": "daily", "indexes": [1, 2], "start": date(2026, 10, 30), "end": date(2026, 11, 1)},
     ]
+
+
+STATUS_KEYS = {"auto_enabled", "refresh_time", "status", "started_at", "finished_at", "error",
+               "result", "trigger", "failed_attempts", "next_run_at", "next_retry_at"}
+
+
+class TestStatusFieldsOverHttp:
+    """GET / PUT /weather/auto and POST /weather/auto/run all return the
+    trigger, the attempt counter and the computed next run / retry."""
+
+    async def test_get_and_put_return_the_schedule_fields(self, admin_client):
+        st = (await admin_client.get("/weather/auto")).json()
+        assert STATUS_KEYS <= set(st)
+        assert (st["trigger"], st["failed_attempts"], st["next_run_at"], st["next_retry_at"]) == \
+            ("auto", 0, None, None)
+
+        resp = await admin_client.put("/weather/auto", json={"auto_enabled": True, "refresh_time": "03:15"})
+        assert resp.status_code == 200
+        st = resp.json()
+        assert STATUS_KEYS <= set(st)
+        nxt = datetime.fromisoformat(st["next_run_at"])
+        # Never run: the last 03:15 is owed (at or before now, within a day).
+        assert (nxt.hour, nxt.minute) == (3, 15)
+        assert datetime.now() - timedelta(days=1) < nxt <= datetime.now()
+        assert st["next_retry_at"] is None
+
+        st = (await admin_client.put("/weather/auto", json={"auto_enabled": False})).json()
+        assert st["next_run_at"] is None and st["next_retry_at"] is None
+
+    async def test_put_reports_a_pending_retry(self, admin_client):
+        await admin_client.get("/weather/auto")  # creates the weather_job row
+        now = datetime.now()
+        await _job(status="error", error="boom", trigger="auto", failed_attempts=1,
+                   started_at=now - timedelta(minutes=11), finished_at=now - timedelta(minutes=10))
+        # Slot ~3 h back (already served by the failed run).
+        st = (await admin_client.put("/weather/auto", json={
+            "auto_enabled": True, "refresh_time": (now - timedelta(hours=3)).strftime("%H:%M")})).json()
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("error", "auto", 1)
+        retry = datetime.fromisoformat(st["next_retry_at"])
+        assert abs(retry - (now + timedelta(minutes=50))) < timedelta(seconds=5)
+        assert datetime.fromisoformat(st["next_run_at"]) > retry
+
+    async def test_run_now_is_manual_and_keeps_the_counter(self, admin_client, monkeypatch):
+        ran = []
+
+        async def fake_execute(**kwargs):  # no network: the run itself is skipped
+            ran.append(kwargs)
+        monkeypatch.setattr(weather_refresh, "execute_locked", fake_execute)
+        now = datetime.now()
+        await admin_client.put("/weather/auto", json={
+            "auto_enabled": True, "refresh_time": (now - timedelta(hours=3)).strftime("%H:%M")})
+        await _job(status="error", error="boom", trigger="auto", failed_attempts=2,
+                   started_at=now - timedelta(minutes=11), finished_at=now - timedelta(minutes=10))
+
+        resp = await admin_client.post("/weather/auto/run")
+        assert resp.status_code == 202, resp.text
+        st = resp.json()
+        assert STATUS_KEYS <= set(st)
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("running", "manual", 2)
+        assert st["next_retry_at"] is None  # nothing is retried while running
+        assert st["next_run_at"] is not None
+        # The detached task got to run (and did nothing), knowing its identity.
+        for task in list(weather_refresh._background):
+            await task
+        assert ran == [{"started": datetime.fromisoformat(st["started_at"])}]
+
+    async def test_manual_success_over_http_cancels_the_pending_retry(self, admin_client, monkeypatch):
+        """A manual run that succeeds between scheduled attempts resets the
+        counter, so the pending scheduled retry is dropped."""
+        async def fake_execute(**kwargs):
+            await weather_refresh._finalize("done", None, "0 / 0; прогноз 0 / 0", kwargs["started"])
+        monkeypatch.setattr(weather_refresh, "execute_locked", fake_execute)
+        now = datetime.now()
+        await admin_client.put("/weather/auto", json={
+            "auto_enabled": True, "refresh_time": (now - timedelta(hours=3)).strftime("%H:%M")})
+        await _job(status="error", error="boom", trigger="auto", failed_attempts=1,
+                   started_at=now - timedelta(minutes=11), finished_at=now - timedelta(minutes=10))
+
+        assert (await admin_client.post("/weather/auto/run")).status_code == 202
+        for task in list(weather_refresh._background):
+            await task
+        st = (await admin_client.get("/weather/auto")).json()
+        assert (st["status"], st["trigger"], st["failed_attempts"]) == ("done", "manual", 0)
+        assert st["next_retry_at"] is None
+        assert datetime.fromisoformat(st["next_run_at"]) > datetime.now()
+
+    async def test_refresh_time_moved_in_an_error_cycle(self, admin_client, monkeypatch):
+        """Moving the daily time while a retry is pending: a slot coming
+        before the retry replaces it; a slot already passed since the failed
+        run is owed at once and the scheduler starts a new cycle."""
+        started = []
+
+        async def fake_start(**kwargs):
+            started.append(kwargs)
+            return True
+        monkeypatch.setattr(weather_refresh, "start_in_background", fake_start)
+        now = datetime.now().replace(second=0, microsecond=0)
+        await admin_client.put("/weather/auto", json={
+            "auto_enabled": True, "refresh_time": (now - timedelta(hours=3)).strftime("%H:%M")})
+        await _job(status="error", error="boom", trigger="auto", failed_attempts=1,
+                   started_at=now - timedelta(minutes=21), finished_at=now - timedelta(minutes=20))
+        st = (await admin_client.get("/weather/auto")).json()
+        assert st["next_retry_at"] is not None
+
+        # Slot 30 min ahead, before the retry (40 min ahead): retry dropped.
+        st = (await admin_client.put("/weather/auto", json={
+            "refresh_time": (now + timedelta(minutes=30)).strftime("%H:%M")})).json()
+        assert st["next_retry_at"] is None
+        assert datetime.fromisoformat(st["next_run_at"]) == now + timedelta(minutes=30)
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == []
+
+        # Slot 10 min back, after the failed run started: owed, new cycle.
+        st = (await admin_client.put("/weather/auto", json={
+            "refresh_time": (now - timedelta(minutes=10)).strftime("%H:%M")})).json()
+        assert datetime.fromisoformat(st["next_run_at"]) == now - timedelta(minutes=10)
+        await scheduler_runner.maybe_refresh_weather()
+        assert started == [SLOT]

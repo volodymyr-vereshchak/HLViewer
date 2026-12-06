@@ -338,19 +338,22 @@ async def maybe_refresh_weather() -> None:
     """Download the missing weather once a day at the admin's chosen time,
     when the automatic update is on. Settings are re-read every tick, so a
     change in the panel applies without restarting this process. Switched on
-    after today's slot, it runs at once — that slot is still owed."""
+    after today's slot, it runs at once — that slot is still owed. A failed
+    scheduled run is retried every RETRY_AFTER_ERROR_SEC, up to
+    MAX_FAILED_ATTEMPTS attempts per daily cycle; the rule lives in
+    weather_refresh.due_run / next_runs, shared with the status the panel
+    shows."""
     st = await weather_refresh.read_status()
-    if not st["auto_enabled"]:
+    kind = weather_refresh.due_run(datetime.now(), st)
+    if kind is None:
         return
-    now = datetime.now()
-    due = _last_due_refresh(now, [st["refresh_time"]])
-    started = st["started_at"]
-    if due is None or (started is not None and started >= due):
-        return
-    logger.info("Weather update due (slot %s, last run %s) — starting", due, started)
+    logger.info(
+        "Weather update due (%s; status %s, trigger %s, failed %s, last run %s) — starting",
+        kind, st["status"], st["trigger"], st["failed_attempts"], st["started_at"],
+    )
     # Detached: a first load can take minutes, and archive ingest shares
     # this loop.
-    if not await weather_refresh.start_in_background():
+    if not await weather_refresh.start_in_background(trigger="auto", new_cycle=kind == "slot"):
         logger.info("Weather update already running elsewhere — skipping")
 
 

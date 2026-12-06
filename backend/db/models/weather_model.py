@@ -271,6 +271,11 @@ class WeatherJob(SQLModel, table=True):
     error: Optional[str] = None
     # What the last run brought, e.g. "248 / 5952" (daily / hourly rows).
     result: Optional[str] = Field(default=None, max_length=255)
+    # What started the current/last run: 'auto' (scheduled, incl. retries)
+    # or 'manual' (the "run now" button).
+    trigger: str = Field(default="auto", max_length=16, sa_column_kwargs={"server_default": "auto"})
+    # Consecutive failed scheduled attempts in the current daily cycle.
+    failed_attempts: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
 
 
 class WeatherAutoRead(SQLModel):
@@ -281,6 +286,16 @@ class WeatherAutoRead(SQLModel):
     finished_at: Optional[datetime] = None
     error: Optional[str] = None
     result: Optional[str] = None
+    trigger: str = "auto"
+    failed_attempts: int = 0
+    # Computed by the service, not stored (naive Europe/Kyiv local times).
+    # next_run_at: the daily slot; null while auto_enabled is off. A value in
+    # the past means the slot is owed and starts on the scheduler's next tick.
+    # next_retry_at: when a failed scheduled run is retried; non-null only
+    # when auto_enabled, no run is in progress, 0 < failed_attempts < 3, and
+    # the retry comes no later than next_run_at.
+    next_run_at: Optional[datetime] = None
+    next_retry_at: Optional[datetime] = None
 
 
 class WeatherAutoUpdate(SQLModel):

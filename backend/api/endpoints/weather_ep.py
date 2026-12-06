@@ -243,6 +243,6 @@ async def auto_settings(data: WeatherAutoUpdate):
              dependencies=[Depends(require_admin)])
 async def auto_run_now():
     """Run the update now, on the server, whatever the schedule says."""
-    if not await weather_refresh.start_in_background():
+    if not await weather_refresh.start_in_background(trigger="manual"):
         raise HTTPException(status_code=409, detail="Оновлення погоди вже виконується")
     return await weather_refresh.read_status()
