@@ -295,3 +295,216 @@ class TestSources:
         await admin_client.post("/weather/import", json={"point_id": p["id"], "daily": [{"day": "2026-01-05"}]})
         row = await self._row(admin_client, p["id"], "2026-01-05")
         assert row["t_mean"] == 7
+
+
+class TestArchiveLag:
+    """An archive row written within ARCHIVE_LAG_DAYS of its day holds
+    Open-Meteo's preliminary values and does not close the day."""
+
+    DAY = date(2026, 1, 5)
+
+    async def _import(self, pid, *, daily=(), hourly=(), source="archive"):
+        from backend.db.dao.weather_dao import WeatherDao
+        async with async_session_factory() as session:
+            await WeatherDao(session).import_rows(pid, list(daily), list(hourly), source=source)
+            await session.commit()
+
+    async def _written_after(self, pid, days: int) -> None:
+        """Pretend every row of the point was written `days` after its day."""
+        import sqlalchemy as sa
+        async with async_session_factory() as session:
+            await session.execute(sa.text(
+                "UPDATE weather_daily SET updated_at = day + make_interval(days => :n) + time '12:00' "
+                "WHERE point_id = :p"), {"n": days, "p": pid})
+            await session.execute(sa.text(
+                "UPDATE weather_hourly SET updated_at = stamp::date + make_interval(days => :n) + time '12:00' "
+                "WHERE point_id = :p"), {"n": days, "p": pid})
+            await session.commit()
+
+    async def _missing(self, pid):
+        from backend.db.dao.weather_dao import WeatherDao
+        async with async_session_factory() as session:
+            [m] = await WeatherDao(session).missing([pid], self.DAY, self.DAY)
+        return m
+
+    def _hours(self, value=1.0):
+        from backend.db.models.weather_model import WeatherHourlyRow
+        return [WeatherHourlyRow(stamp=datetime.combine(self.DAY, datetime.min.time()) + timedelta(hours=h),
+                                 temperature=value) for h in range(24)]
+
+    def _day(self, value=1.0):
+        from backend.db.models.weather_model import WeatherDailyRow
+        return [WeatherDailyRow(day=self.DAY, t_mean=value)]
+
+    async def test_archive_written_a_day_later_is_still_missing(self, admin_client, seed_topology):
+        from backend.db.models.weather_model import DateRange
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(), hourly=self._hours())
+        await self._written_after(p["id"], 1)
+        m = await self._missing(p["id"])
+        assert m.daily == [DateRange(first=self.DAY, last=self.DAY)]
+        assert m.hourly == [DateRange(first=self.DAY, last=self.DAY)]
+
+    async def test_archive_written_after_the_lag_closes_the_day(self, admin_client, seed_topology):
+        from backend.db.dao.weather_dao import ARCHIVE_LAG_DAYS
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(), hourly=self._hours())
+        await self._written_after(p["id"], ARCHIVE_LAG_DAYS)
+        m = await self._missing(p["id"])
+        assert (m.daily, m.hourly) == ([], [])
+
+    async def test_a_refetch_after_the_lag_closes_a_preliminary_day(self, admin_client, seed_topology):
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(1.0), hourly=self._hours(1.0))
+        await self._written_after(p["id"], 1)
+        await self._import(p["id"], daily=self._day(2.0), hourly=self._hours(2.0))  # now: > lag
+        m = await self._missing(p["id"])
+        assert (m.daily, m.hourly) == ([], [])
+
+    async def test_an_empty_marker_for_an_old_day_closes_it(self, admin_client, seed_topology):
+        from backend.db.models.weather_model import WeatherDailyRow, WeatherHourlyRow
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(
+            p["id"], daily=[WeatherDailyRow(day=self.DAY)],
+            hourly=[WeatherHourlyRow(stamp=h.stamp) for h in self._hours()],
+        )
+        m = await self._missing(p["id"])
+        assert (m.daily, m.hourly) == ([], [])
+
+    async def test_an_empty_answer_finalizes_a_preliminary_day_keeping_its_values(
+            self, admin_client, seed_topology):
+        """Preliminary values, then the archive answers empty past
+        ARCHIVE_FINAL_DAYS: the values stay, the day stops being missing
+        (otherwise it would be re-requested on every run)."""
+        from backend.db.models.weather_model import WeatherDailyRow, WeatherHourlyRow
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(3.0), hourly=self._hours(3.0))
+        await self._written_after(p["id"], 1)
+        assert (await self._missing(p["id"])).daily
+        await self._import(
+            p["id"], daily=[WeatherDailyRow(day=self.DAY)],
+            hourly=[WeatherHourlyRow(stamp=h.stamp) for h in self._hours()],
+        )
+        m = await self._missing(p["id"])
+        assert (m.daily, m.hourly) == ([], [])
+        row = await TestSources()._row(admin_client, p["id"], self.DAY.isoformat())
+        assert (row["source"], row["t_mean"]) == ("archive", 3.0)
+
+    async def test_a_forecast_written_late_does_not_close_the_day(self, admin_client, seed_topology):
+        from backend.db.dao.weather_dao import ARCHIVE_LAG_DAYS
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(), hourly=self._hours(), source="forecast")
+        await self._written_after(p["id"], ARCHIVE_LAG_DAYS + 30)
+        m = await self._missing(p["id"])
+        assert m.daily and m.hourly
+
+    async def test_an_empty_answer_finalizes_an_old_forecast_keeping_its_values(
+            self, admin_client, seed_topology):
+        """A forecast with values for a day older than ARCHIVE_FINAL_DAYS
+        (e.g. relabeled by migration b8d2f4a6c0e1) and an empty archive
+        answer: the row becomes archive, keeps its values and closes the day
+        — otherwise it would be re-requested on every run."""
+        from backend.db.models.weather_model import WeatherDailyRow, WeatherHourlyRow
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(6.0), hourly=self._hours(6.0), source="forecast")
+        m = await self._missing(p["id"])
+        assert m.daily and m.hourly
+        await self._import(
+            p["id"], daily=[WeatherDailyRow(day=self.DAY)],
+            hourly=[WeatherHourlyRow(stamp=h.stamp) for h in self._hours()],
+        )
+        m = await self._missing(p["id"])
+        assert (m.daily, m.hourly) == ([], [])
+        row = await TestSources()._row(admin_client, p["id"], self.DAY.isoformat())
+        assert (row["source"], row["t_mean"]) == ("archive", 6.0)
+        hours = (await admin_client.get("/weather/hourly", params={
+            "point_id": p["id"], "date_from": self.DAY.isoformat(), "date_to": self.DAY.isoformat()})).json()
+        assert len(hours) == 24
+        assert {(h["source"], h["temperature"]) for h in hours} == {("archive", 6.0)}
+
+    async def test_an_empty_answer_leaves_a_recent_forecast_alone(self, admin_client, seed_topology):
+        """Within ARCHIVE_FINAL_DAYS an empty archive answer means "not
+        published yet": no marker is written, the forecast stays a forecast."""
+        from backend.db.dao.weather_dao import ARCHIVE_FINAL_DAYS, WeatherDao
+        from backend.db.models.weather_model import WeatherDailyRow
+        p = await _point(admin_client, seed_topology["branch"])
+        today = date.today()
+        recent = today - timedelta(days=ARCHIVE_FINAL_DAYS - 1)
+        async with async_session_factory() as session:
+            dao = WeatherDao(session)
+            await dao.import_rows(p["id"], [WeatherDailyRow(day=recent, t_mean=2.0)], [],
+                                  source="forecast", today=today)
+            await dao.import_rows(p["id"], [WeatherDailyRow(day=recent)], [], today=today)
+            await session.commit()
+        row = await TestSources()._row(admin_client, p["id"], recent.isoformat())
+        assert (row["source"], row["t_mean"]) == ("forecast", 2.0)
+
+    async def _set_updated_at(self, pid, hours: list[int], at: datetime) -> None:
+        """Move updated_at of the given hours of DAY (and the daily row) to `at`."""
+        import sqlalchemy as sa
+        async with async_session_factory() as session:
+            for h in hours:
+                await session.execute(sa.text(
+                    "UPDATE weather_hourly SET updated_at = :at WHERE point_id = :p AND stamp = :s"),
+                    {"at": at, "p": pid, "s": datetime.combine(self.DAY, datetime.min.time()) + timedelta(hours=h)})
+            await session.execute(sa.text(
+                "UPDATE weather_daily SET updated_at = :at WHERE point_id = :p AND day = :d"),
+                {"at": at, "p": pid, "d": self.DAY})
+            await session.commit()
+
+    async def test_the_lag_boundary_is_by_calendar_date(self, admin_client, seed_topology):
+        """Written 23:59 on day + LAG - 1 is still preliminary; 00:00 on
+        day + LAG already closes the day."""
+        from backend.db.dao.weather_dao import ARCHIVE_LAG_DAYS
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(), hourly=self._hours())
+        late_eve = datetime.combine(self.DAY + timedelta(days=ARCHIVE_LAG_DAYS - 1), datetime.max.time())
+        await self._set_updated_at(p["id"], list(range(24)), late_eve.replace(microsecond=0))
+        m = await self._missing(p["id"])
+        assert m.daily and m.hourly
+        midnight = datetime.combine(self.DAY + timedelta(days=ARCHIVE_LAG_DAYS), datetime.min.time())
+        await self._set_updated_at(p["id"], list(range(24)), midnight)
+        m = await self._missing(p["id"])
+        assert (m.daily, m.hourly) == ([], [])
+
+    async def test_hourly_counts_only_the_final_hours_of_a_day(self, admin_client, seed_topology):
+        """Some hours of one day final, some preliminary: the day closes only
+        when at least HOURS_PER_DAY_MIN of them are final."""
+        from backend.db.dao.weather_dao import ARCHIVE_LAG_DAYS, HOURS_PER_DAY_MIN
+        from backend.db.models.weather_model import DateRange
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], hourly=self._hours())
+        await self._written_after(p["id"], ARCHIVE_LAG_DAYS)  # all 24 final
+        early = datetime.combine(self.DAY + timedelta(days=1), datetime.min.time())
+        too_many = 24 - HOURS_PER_DAY_MIN + 1
+        await self._set_updated_at(p["id"], list(range(too_many)), early)
+        m = await self._missing(p["id"])
+        assert m.hourly == [DateRange(first=self.DAY, last=self.DAY)]
+        # Re-finalize one of them: exactly HOURS_PER_DAY_MIN final hours now.
+        final = datetime.combine(self.DAY + timedelta(days=ARCHIVE_LAG_DAYS), datetime.min.time())
+        await self._set_updated_at(p["id"], [0], final)
+        m = await self._missing(p["id"])
+        assert m.hourly == []
+
+    async def test_the_import_endpoint_refreshes_updated_at(self, admin_client, seed_topology):
+        """A normal archive re-upload over HTTP overwrites a preliminary row
+        and moves updated_at, closing the day."""
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day(1.0))
+        await self._written_after(p["id"], 1)
+        assert (await self._missing(p["id"])).daily
+        resp = await admin_client.post("/weather/import", json={
+            "point_id": p["id"], "daily": [{"day": self.DAY.isoformat(), "t_mean": 4.5}]})
+        assert resp.status_code < 300, resp.text
+        assert (await self._missing(p["id"])).daily == []
+        row = await TestSources()._row(admin_client, p["id"], self.DAY.isoformat())
+        assert (row["source"], row["t_mean"]) == ("archive", 4.5)
+
+    async def test_a_preliminary_day_is_missing_in_the_http_plan(self, admin_client, seed_topology):
+        p = await _point(admin_client, seed_topology["branch"])
+        await self._import(p["id"], daily=self._day())
+        await self._written_after(p["id"], 2)
+        plan = (await admin_client.get("/weather/plan", params={
+            "branch_id": seed_topology["branch"], "date_from": self.DAY.isoformat(),
+            "date_to": self.DAY.isoformat()})).json()
+        assert plan["points"][0]["daily"] == [{"first": self.DAY.isoformat(), "last": self.DAY.isoformat()}]

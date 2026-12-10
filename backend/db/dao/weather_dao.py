@@ -37,8 +37,16 @@ MAX_BIND_PARAMS = 32767
 # An archive day this old that Open-Meteo still returns empty is not "not
 # published yet" — the reanalysis lags days, not weeks. Such a day is stored
 # as an empty archive row so it stops counting as missing and is not asked
-# for again on every run.
+# for again on every run; a row already stored for that day keeps its values
+# and is finalized as archive instead.
 ARCHIVE_FINAL_DAYS = 10
+# Open-Meteo's archive (best_match) fills the last days with preliminary ECMWF
+# IFS values until ERA5 catches up (~5 days). An archive row written less than
+# this many days after its own day is such a preliminary value: it does not
+# close the day, so the next refresh past the lag fetches it again. The server
+# refresh stops this many days before today (services/weather_refresh.py) and
+# the browser download uses the same number (hl_frontend openMeteo.ts).
+ARCHIVE_LAG_DAYS = 7
 
 
 def collapse_days(days: Iterable[date]) -> list[DateRange]:
@@ -181,11 +189,31 @@ class WeatherDao:
         return row.first, row.last
 
     async def missing(self, point_ids: list[int], first: date, last: date) -> list[WeatherMissing]:
-        """Days in [first, last] with no archive row, and days with fewer than
-        HOURS_PER_DAY_MIN archive hours, per point. A forecast does not cover
-        a day — the archive still has to replace it. An empty archive row
-        does: it records that the archive has nothing there (see
-        ARCHIVE_FINAL_DAYS)."""
+        """Days in [first, last] the archive has not closed yet, per point.
+
+        A day is closed by a FINAL archive row: one written (updated_at) at
+        least ARCHIVE_LAG_DAYS after the day itself. An earlier archive row
+        holds Open-Meteo's preliminary values (ECMWF IFS before ERA5 arrives),
+        so its day stays missing and the next refresh past the lag fetches it
+        again; the archive upsert then overwrites it and moves updated_at.
+        Daily: one final archive row closes the day. Hourly: at least
+        HOURS_PER_DAY_MIN final archive hours of the day close it.
+
+        A forecast does not close a day — the archive still has to replace
+        it. An empty archive answer does: it records that the archive has
+        nothing there (see ARCHIVE_FINAL_DAYS); such markers are only written
+        for days older than ARCHIVE_FINAL_DAYS, so they are final by
+        construction. Over an existing row (archive or forecast) the marker
+        keeps its values and finalizes it as archive.
+
+        Archive rows stored before this rule read as preliminary whenever
+        their lag is below ARCHIVE_LAG_DAYS and are fetched once more: rows
+        created before migration e7a9c3d1f4b2 carry updated_at = the
+        migration time (2026-11-08), so days 02–07.11.2026 qualify, and so
+        does any later archive row downloaded within the lag (e.g. browser
+        downloads after 08.11 that ran up to the probe end). Data migration
+        b8d2f4a6c0e1 also relabels such rows, and every archive row with
+        values of 01.11–10.12.2026, as 'forecast' so they are re-fetched."""
         if not point_ids or first > last:
             return [WeatherMissing(point_id=p) for p in point_ids]
         have_daily: dict[int, set[date]] = defaultdict(set)
@@ -194,6 +222,7 @@ class WeatherDao:
                 WeatherDaily.point_id.in_(point_ids),
                 WeatherDaily.day.between(first, last),
                 WeatherDaily.source == "archive",
+                func.date(WeatherDaily.updated_at) - WeatherDaily.day >= ARCHIVE_LAG_DAYS,
             )
         ):
             have_daily[r.point_id].add(r.day)
@@ -206,6 +235,7 @@ class WeatherDao:
                 WeatherHourly.stamp >= datetime.combine(first, datetime.min.time()),
                 WeatherHourly.stamp < datetime.combine(last + timedelta(days=1), datetime.min.time()),
                 WeatherHourly.source == "archive",
+                func.date(WeatherHourly.updated_at) - day_col >= ARCHIVE_LAG_DAYS,
             )
             .group_by(WeatherHourly.point_id, day_col)
             .having(func.count() >= HOURS_PER_DAY_MIN)
@@ -228,8 +258,16 @@ class WeatherDao:
                       rows: list[dict], source: str, keep_existing: bool = False) -> int:
         """Rows written (inserted or updated). History overwrites anything; a
         forecast overwrites only a forecast, so a day the archive already has
-        is left alone. `keep_existing` inserts only — for the empty archive
-        markers, which must never blank out values already stored."""
+        is left alone. `keep_existing` is for the empty archive markers,
+        which must never blank out values already stored: a new key is
+        inserted; an existing row, archive or forecast, keeps its values but
+        becomes source='archive' with updated_at moved to now. Markers exist
+        only for days older than ARCHIVE_FINAL_DAYS (import_rows), so this
+        finalizes a day the archive will never fill: without it, missing()
+        would re-request on every run a day stored with preliminary archive
+        values (early updated_at) or held as a forecast (e.g. relabeled by
+        migration b8d2f4a6c0e1). The kept values are the best the day will
+        get."""
         if not rows:
             return 0
         written = 0
@@ -237,7 +275,10 @@ class WeatherDao:
         for i in range(0, len(rows), per_insert):
             stmt = insert(model).values(rows[i:i + per_insert])
             if keep_existing:
-                stmt = stmt.on_conflict_do_nothing(index_elements=list(key))
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=list(key),
+                    set_={"source": "archive", "updated_at": stmt.excluded.updated_at},
+                )
             else:
                 stmt = stmt.on_conflict_do_update(
                     index_elements=list(key),
@@ -257,9 +298,11 @@ class WeatherDao:
         (Open-Meteo returns nulls for days the reanalysis has not reached, and
         a forecast with nothing in it says nothing). An ARCHIVE day older
         than ARCHIVE_FINAL_DAYS that is still empty is kept, as a marker that
-        the archive has nothing there. Duplicates of one key keep the last:
-        one INSERT cannot touch a row twice, and the autumn DST hour comes
-        twice in a local-time series."""
+        the archive has nothing there; if the day is already stored (with
+        values, as archive or forecast), the marker keeps those values and
+        only finalizes the row as archive (see _upsert). Duplicates of one
+        key keep the last: one INSERT cannot touch a row twice, and the
+        autumn DST hour comes twice in a local-time series."""
         now = datetime.now()
         final_before = (today or date.today()) - timedelta(days=ARCHIVE_FINAL_DAYS)
 

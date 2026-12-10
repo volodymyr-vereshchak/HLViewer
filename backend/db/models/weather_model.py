@@ -95,7 +95,9 @@ class WeatherDaily(SQLModel, table=True):
     # overwrites an archive row (see WeatherDao._upsert).
     source: str = Field(default="archive", max_length=8, sa_column_kwargs={"server_default": "archive"})
     # Application clock (Europe/Kyiv), like every stamp here; updated_at says
-    # when the values were last written — for a forecast, how fresh it is.
+    # when the row was last written or confirmed by the archive (an empty
+    # archive marker for an old day moves it and sets source='archive'
+    # without writing values) — for a forecast, how fresh it is.
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -128,7 +130,9 @@ class WeatherHourly(SQLModel, table=True):
     # overwrites an archive row (see WeatherDao._upsert).
     source: str = Field(default="archive", max_length=8, sa_column_kwargs={"server_default": "archive"})
     # Application clock (Europe/Kyiv), like every stamp here; updated_at says
-    # when the values were last written — for a forecast, how fresh it is.
+    # when the row was last written or confirmed by the archive (an empty
+    # archive marker for an old day moves it and sets source='archive'
+    # without writing values) — for a forecast, how fresh it is.
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

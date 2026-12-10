@@ -24,7 +24,7 @@ import httpx
 import sqlalchemy as sa
 from sqlmodel import select
 
-from backend.db.dao.weather_dao import WeatherDao
+from backend.db.dao.weather_dao import ARCHIVE_LAG_DAYS, WeatherDao
 from backend.db.engine import async_session_factory
 from backend.db.models.weather_model import (
     WeatherDailyRow,
@@ -45,7 +45,7 @@ FORECAST_DAYS = 16
 #: not published yet, until the archive replaces them.
 FORECAST_PAST_DAYS = 7
 POINTS_PER_REQUEST = 10
-ARCHIVE_LAG_DAYS = 7
+# ARCHIVE_LAG_DAYS lives in weather_dao (missing() needs it too).
 REQUEST_TIMEOUT_SEC = 180
 #: A running job silent for this long is taken to have died.
 STALE_SECONDS = 30 * 60

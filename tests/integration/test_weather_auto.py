@@ -534,3 +534,70 @@ class TestStatusFieldsOverHttp:
         assert datetime.fromisoformat(st["next_run_at"]) == now - timedelta(minutes=10)
         await scheduler_runner.maybe_refresh_weather()
         assert started == [SLOT]
+
+
+class TestArchiveLagInRefresh:
+    async def test_the_lag_constant_is_shared_with_the_dao(self):
+        """weather_refresh imports ARCHIVE_LAG_DAYS from weather_dao and never
+        assigns its own copy that could drift from the DAO's."""
+        import ast
+        import inspect
+        from backend.db.dao import weather_dao
+        tree = ast.parse(inspect.getsource(weather_refresh))
+        assigned = {
+            t.id
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(t, ast.Name)
+        }
+        assert "ARCHIVE_LAG_DAYS" not in assigned
+        imported = {
+            a.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "backend.db.dao.weather_dao"
+            for a in node.names
+        }
+        assert "ARCHIVE_LAG_DAYS" in imported
+        assert weather_dao.ARCHIVE_LAG_DAYS == 7
+
+    async def test_refetches_preliminary_days_and_stops_the_lag_before_today(
+            self, admin_client, seed_topology):
+        """Hostlib reaches yesterday; the point has final archive days up to
+        TODAY-10 and preliminary ones (written a day after) for TODAY-9..-8.
+        The run asks the archive for TODAY-9..TODAY-7 only (never past the
+        lag), and afterwards those days are closed."""
+        from backend.db.dao.weather_dao import WeatherDao
+        b, l1 = seed_topology["branch"], seed_topology["line1"]
+        span = [TODAY - timedelta(days=d) for d in range(12, 0, -1)]  # TODAY-12 .. TODAY-1
+        await _archive(l1, span)
+        p = await _point(admin_client, b, "A", [l1])
+        stored = [d for d in span if d <= TODAY - timedelta(days=8)]
+        resp = await admin_client.post("/weather/import", json={
+            "point_id": p["id"], "daily": [{"day": d.isoformat(), "t_mean": 9} for d in stored]})
+        assert resp.status_code < 300, resp.text
+        async with async_session_factory() as session:
+            await session.execute(sa.text(
+                "UPDATE weather_daily SET updated_at = day + interval '1 day' "
+                "WHERE point_id = :p AND day >= :d"), {"p": p["id"], "d": TODAY - timedelta(days=9)})
+            await session.commit()
+
+        calls: list = []
+        assert await weather_refresh.acquire(trigger="manual")
+        await weather_refresh.execute_locked(today=TODAY, transport=_fake_open_meteo(calls))
+        st = (await admin_client.get("/weather/auto")).json()
+        assert st["status"] == "done", st
+
+        archive = [c for c in calls if c["host"].startswith("archive")]
+        daily = [(c["start_date"], c["end_date"]) for c in archive if "daily" in c]
+        hourly = [(c["start_date"], c["end_date"]) for c in archive if "hourly" in c]
+        lag_end = (TODAY - timedelta(days=weather_refresh.ARCHIVE_LAG_DAYS)).isoformat()
+        assert daily == [((TODAY - timedelta(days=9)).isoformat(), lag_end)]
+        assert hourly == [((TODAY - timedelta(days=12)).isoformat(), lag_end)]
+        assert all(c["end_date"] <= lag_end for c in archive)
+
+        # The refetch moved updated_at past the lag: TODAY-12..TODAY-7 closed.
+        async with async_session_factory() as session:
+            [m] = await WeatherDao(session).missing(
+                [p["id"]], TODAY - timedelta(days=12), TODAY - timedelta(days=7))
+        assert (m.daily, m.hourly) == ([], [])
