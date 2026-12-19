@@ -7,7 +7,6 @@ from backend.api.endpoints.auth_ep import get_current_user
 from backend.db.engine import get_session
 from backend.db.preload_db.preload_db import preload_db
 from backend.hl_engine.main import update_hostlibs, update_direct
-from backend.hl_engine.hostlib_updater import HostlibUpdater
 from backend.hl_engine import update_job_lock
 from utils.logger import logger_setup
 
@@ -70,13 +69,6 @@ class RootRouter:
             tags=["root"],
             methods=["POST"],
             status_code=status.HTTP_201_CREATED,
-        )
-        self.router.add_api_route(
-            path="/get_report/",
-            endpoint=self.get_report,
-            tags=["root"],
-            methods=["GET"],
-            status_code=status.HTTP_200_OK,
         )
 
     # ── Shared job-state helpers (DB-backed) ──────────────────────────────────
@@ -159,81 +151,6 @@ class RootRouter:
         )
         await session.commit()
         return await self._read()
-
-    async def get_report(self, session: AsyncSession = Depends(get_session)):
-        """Get gas volume report for the last 24 hours without updating hostlibs"""
-        try:
-            updater = HostlibUpdater()
-            from backend.db.dao.hourly_archive_dao import HourlyArchiveDao
-            from backend.db.dao.dpd_line_dao import DpdLineArchiveDao
-            from backend.db.models import HourlyArchiveList
-            from backend.db.models.dpd_line_model import DpdLine
-            from backend.db.models.line_model import Line
-            from datetime import timedelta
-            from sqlmodel import select
-            import pandas as pd
-
-            # Report covers the lines flagged include_in_report; the flag
-            # is_high_pressure switches the Pвх/Pвых label per line.
-            report_lines = (await session.execute(
-                select(Line).where(Line.include_in_report == True)  # noqa: E712
-            )).scalars().all()
-            line_flags = {ln.id: ln.is_high_pressure for ln in report_lines}
-            # DPD lines carry the same flag; they have no is_high_pressure —
-            # the report labels their pressure as Pвых.
-            dpd_report_lines = (await session.execute(
-                select(DpdLine).where(
-                    DpdLine.include_in_report == True,  # noqa: E712
-                    DpdLine.active == True,  # noqa: E712
-                )
-            )).scalars().all()
-            line_flags.update({dl.id: False for dl in dpd_report_lines})
-            if not line_flags:
-                return {
-                    "message": "Немає ліній з увімкненим прапорцем «у звіт» (include_in_report)",
-                    "success": False,
-                }
-
-            # Получаем данные за последние 24 часа
-            end = await HourlyArchiveDao(session=session).get_last_period()
-            if end is None:
-                return {"message": "Немає годинних даних для звіту", "success": False}
-            start = end - timedelta(hours=23)
-            result = await HourlyArchiveDao(session=session).get_range(
-                from_date=start, to_date=end
-            )
-
-            # Конвертируем в DataFrame
-            extracted_data = [
-                HourlyArchiveList(**vars(item)).model_dump() for item in result
-            ]
-            # DPD-line rows come from their own archive; w_volume_dp is 0 (no
-            # dP on correctors) so the shared message math stays numeric.
-            if dpd_report_lines:
-                dpd_rows = await DpdLineArchiveDao(session).load_range(
-                    "hourly", [dl.id for dl in dpd_report_lines], start, end
-                )
-                extracted_data.extend({
-                    "line_id": r["dpd_line_id"],
-                    "period": r["stamp"],
-                    "volume": r["volume"] or 0.0,
-                    "w_volume_dp": 0.0,
-                    "pressure": r["pressure"] or 0.0,
-                    "temperature": r["temperature"] or 0.0,
-                    "density": None,
-                } for r in dpd_rows)
-            if not extracted_data:
-                return {"message": "Немає годинних даних для звіту", "success": False}
-            df = pd.DataFrame(extracted_data).sort_values("period")
-
-            # Создаем сообщение
-            message = await updater.create_message(df, line_flags)
-
-            return {"message": message, "success": True}
-
-        except Exception as e:
-            self.logger.error(f"Error generating report: {e}", exc_info=True)
-            return {"message": f"Ошибка при генерации отчета: {str(e)}", "success": False}
 
 
 root_router = RootRouter().router

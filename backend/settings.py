@@ -28,11 +28,6 @@ backend_settings = {
         t.strip() for t in os.getenv("DPD_REFRESH_TIMES", "10:00,16:00").split(",")
         if t.strip()
     ],
-    "BOT_TOKEN": os.getenv("BOT_TOKEN"),
-    "CHAT_ID": os.getenv("CHAT_ID"),
-    "SENDER_EMAIL": os.getenv("SENDER_EMAIL", ""),
-    "EMAIL_PASSWORD": os.getenv("EMAIL_PASSWORD"),
-    "EMAIL_RECEIVERS": [x for x in os.getenv("EMAIL_RECEIVERS", "").split(",") if x],
     "ENTERPRISE_MAPPINGS_PATH": os.getenv(
         "ENTERPRISE_MAPPINGS_PATH",
         "backend/data/enterprise_mappings.xlsx"

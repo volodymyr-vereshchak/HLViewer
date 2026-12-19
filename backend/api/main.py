@@ -43,7 +43,6 @@ from backend.api.endpoints import grs_model_ep
 from backend.api.endpoints import polling_ep
 from backend.api.endpoints import polling_agent_ep
 from backend.api.endpoints import system_update_ep
-from backend.telegram_notifier.telegram_norifier import TelegramBot
 from backend.db.engine import async_session_factory
 from backend.db.models.app_user_model import AppUser
 from backend.api.endpoints.auth_ep import (

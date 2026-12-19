@@ -1,18 +1,13 @@
-"""Updater plumbing: the DB-backed update_job lock (single row, id=1) and the
-HostlibUpdater notification messages (Telegram/e-mail text only — nothing is
-sent). The /update_data/ endpoints are exercised with update_hostlibs mocked.
+"""Updater plumbing: the DB-backed update_job lock (single row, id=1). The
+/update_data/ endpoints are exercised with update_hostlibs mocked.
 """
 
-from datetime import datetime, timedelta
-
-import pandas as pd
 import pytest_asyncio
 import sqlalchemy as sa
 
 from backend.db.engine import async_session_factory
 from backend.db.models import UpdateJob
 from backend.hl_engine import update_job_lock
-from backend.hl_engine.hostlib_updater import HostlibUpdater
 
 
 @pytest_asyncio.fixture
@@ -173,100 +168,3 @@ class TestUpdateEndpoints:
         resp = await admin_client.post("/update_data/reset")
         assert resp.status_code == 200
         assert resp.json()["status"] == "idle"
-
-
-class TestGetReport:
-    async def test_report_for_flagged_lines(self, admin_client, seed_topology):
-        from backend.db.models import HourlyArchive, Line
-
-        async with async_session_factory() as session:
-            line = await session.get(Line, seed_topology["line1"])
-            line.include_in_report = True
-            session.add(line)
-            for hour in range(24):
-                session.add(
-                    HourlyArchive(
-                        period=datetime(2024, 12, 25, hour),
-                        volume=10.0,
-                        w_volume_dp=100.0,
-                        pressure=5.0,
-                        temperature=20.0,
-                        density=0.7,
-                        line_id=seed_topology["line1"],
-                    )
-                )
-            await session.commit()
-
-        resp = await admin_client.get("/get_report/")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["success"] is True, body["message"]
-        assert "<b>l1</b>" in body["message"]
-        assert "240.0" in body["message"]  # 24 × 10 m³
-
-    async def test_report_without_flagged_lines(self, admin_client, seed_topology):
-        resp = await admin_client.get("/get_report/")
-        body = resp.json()
-        assert body["success"] is False
-        assert "include_in_report" in body["message"]
-
-    async def test_report_without_data(self, admin_client, seed_topology):
-        from backend.db.models import Line
-
-        async with async_session_factory() as session:
-            line = await session.get(Line, seed_topology["line1"])
-            line.include_in_report = True
-            session.add(line)
-            await session.commit()
-
-        resp = await admin_client.get("/get_report/")
-        body = resp.json()
-        assert body["success"] is False
-
-
-class TestNotificationMessages:
-    def _df(self, line_id: int, hours: int = 24, volume: float = 10.0) -> pd.DataFrame:
-        start = datetime(2024, 12, 25, 0)
-        return pd.DataFrame(
-            [
-                {
-                    "line_id": line_id,
-                    "period": start + timedelta(hours=h),
-                    "volume": volume,
-                    "w_volume_dp": 100.0,
-                    "pressure": 5.0,
-                }
-                for h in range(hours)
-            ]
-        )
-
-    async def test_telegram_message_low_pressure_line(self, seed_topology):
-        line1 = seed_topology["line1"]
-        message = await HostlibUpdater.create_message(
-            self._df(line1), {line1: False}
-        )
-        assert "Объем по ГРС за последние 24 часа" in message
-        assert "<b>l1</b>" in message  # line name from DB
-        assert "240.0" in message  # 24 × 10 m³
-        assert "Pвых" in message  # low-pressure line label
-        # meter=False → outlet pressure corrected by w_volume_dp/10000
-        assert "4.99" in message
-        # full 24 hours → no missing-data marker
-        assert "🔴" not in message
-
-    async def test_telegram_message_high_pressure_and_gaps(self, seed_topology):
-        line1 = seed_topology["line1"]
-        message = await HostlibUpdater.create_message(
-            self._df(line1, hours=20), {line1: True}
-        )
-        assert "Pвх" in message  # high-pressure line label
-        assert "🔴" in message  # fewer than 24 hourly records
-
-    async def test_email_message_contains_table(self, seed_topology):
-        line1 = seed_topology["line1"]
-        message = await HostlibUpdater.create_email_message(
-            self._df(line1), {line1: False}
-        )
-        assert "<html>" in message
-        assert "l1" in message
-        assert "240" in message
