@@ -6,7 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from backend.api.endpoints.auth_ep import get_branch_filter
+from backend.api.endpoints.auth_ep import get_allowed_line_ids, get_branch_filter
 from backend.db.dao.custom_exceptions import DatabaseIntegrityError
 from backend.db.dao.line_dao import LineDao
 from backend.db.engine import get_session
@@ -152,7 +152,20 @@ class LineRouter:
         result = await session.execute(stmt)
         return result.scalars().all()
 
-    async def get_line_by_id(self, line_id: int, session: AsyncSession = Depends(get_session)):
+    @staticmethod
+    def _check_visible(line_id: int, allowed_line_ids: list[int] | None) -> None:
+        """404 and not 403: the answer must not tell a line of another branch
+        from one that does not exist."""
+        if allowed_line_ids is not None and line_id not in allowed_line_ids:
+            raise HTTPException(status_code=404, detail="Line not found")
+
+    async def get_line_by_id(
+        self,
+        line_id: int,
+        allowed_line_ids: list[int] | None = Depends(get_allowed_line_ids),
+        session: AsyncSession = Depends(get_session),
+    ):
+        self._check_visible(line_id, allowed_line_ids)
         line = await LineDao(session=session).get_by_id(line_id)
         if not line:
             raise HTTPException(status_code=404, detail="Line not found")
@@ -193,9 +206,11 @@ class LineRouter:
             None, description="Перший день, включно. Порожньо — від початку архіву"),
         to_date: Optional[date] = Query(
             None, description="Останній день, включно. Порожньо — до кінця архіву"),
+        allowed_line_ids: list[int] | None = Depends(get_allowed_line_ids),
         session: AsyncSession = Depends(get_session),
     ):
         """What clearing this range would take, counted by kind."""
+        self._check_visible(line_id, allowed_line_ids)
         line = await self._line_or_404(line_id, session)
         self._range(from_date, to_date, removing=False)
         return {

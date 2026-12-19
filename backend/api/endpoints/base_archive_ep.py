@@ -80,10 +80,14 @@ class BaseArchiveRouter:
     async def get_last_period(
         self,
         line_id: list[int] = Query(None),
+        allowed_line_ids: list[int] | None = Depends(get_allowed_line_ids),
         session: AsyncSession = Depends(get_session),
     ):
         from sqlalchemy import func
         from sqlmodel import select
+        line_id = self._scope_line_ids(line_id, allowed_line_ids)
+        if self._scope_is_empty(line_id):
+            return {"last_period": None}
         dao = self.archive_dao(session=session)
         stmt = select(func.max(dao.model.period))
         if line_id:
@@ -97,12 +101,16 @@ class BaseArchiveRouter:
         from_date: datetime = Query(None),
         to_date: datetime = Query(None),
         line_id: list[int] = Query(None),
+        allowed_line_ids: list[int] | None = Depends(get_allowed_line_ids),
         session: AsyncSession = Depends(get_session),
     ):
         # The hourly view asks for the И/А counters over the same range as the
         # archive, so it answers the same way when a date is missing instead of
         # quietly counting the whole table.
         self._check_dates(from_date, to_date)
+        line_id = self._scope_line_ids(line_id, allowed_line_ids)
+        if self._scope_is_empty(line_id):
+            return []
         return await self.archive_dao(session=session).get_data_counts_by_hour(
             from_date=from_date, to_date=to_date, line_id=line_id
         )

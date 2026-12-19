@@ -12,7 +12,7 @@ import logging
 import re
 from collections import defaultdict
 from datetime import date, datetime
-from typing import Optional
+from typing import Callable, Optional
 
 import openpyxl
 from openpyxl.comments import Comment
@@ -253,11 +253,16 @@ def _add_line_id_formulas_and_protection(ws, n_lines: int):
     ws.protection.sheet = True
 
 
-async def build_template_workbook() -> openpyxl.Workbook:
+async def build_template_workbook(
+    permits_line: Optional[Callable[[int], bool]] = None,
+) -> openpyxl.Workbook:
     """Empty import template: data sheet with hints + reference sheet with the
     device catalog and all lines (ID + calculator + LUMG context). Manufacturer,
-    model, line-ID and Так/Ні columns are restricted by strict dropdowns."""
+    model, line-ID and Так/Ні columns are restricted by strict dropdowns.
+    `permits_line` narrows the lines to those a restricted user may see."""
     manufacturers, corector_types, lines_ctx = await _catalog_for_workbook()
+    if permits_line is not None:
+        lines_ctx = [row for row in lines_ctx if permits_line(row[0])]
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -297,7 +302,10 @@ async def build_template_workbook() -> openpyxl.Workbook:
     return wb
 
 
-async def build_export_workbook() -> openpyxl.Workbook:
+async def build_export_workbook(
+    branch_ids: Optional[list[int]] = None,
+    permits_line: Optional[Callable[[int], bool]] = None,
+) -> openpyxl.Workbook:
     """Export the current enterprise table; device codes resolved through the
     corrector-type catalog when linked, legacy columns otherwise. Carries the
     same reference sheet and strict dropdowns as the template — exports are
@@ -306,14 +314,22 @@ async def build_export_workbook() -> openpyxl.Workbook:
     One row per POINT, carrying the corrector in force now. A point whose
     history holds several correctors is marked in the hint column, so it is
     visible that the file is not the whole story — replacements are entered in
-    the admin panel, and re-importing this file leaves them alone."""
+    the admin panel, and re-importing this file leaves them alone.
+
+    `branch_ids` (None = all) and `permits_line` narrow the points and the
+    reference lines to what a restricted user may see."""
     async with async_session_factory() as session:
         dao = EnterpriseDao(session)
-        enterprises = await dao.get_all()
+        enterprises = (
+            await dao.get_all() if branch_ids is None
+            else await dao.get_by_branch_ids(branch_ids)
+        )
         histories = {e.id: await dao.get_history_resolved(e.id) for e in enterprises}
         manufacturers = await ManufacturerDao(session).get_all()
         corector_types = await CorectorTypeDao(session).get_all()
         lines_ctx = await _lines_with_context(session)
+    if permits_line is not None:
+        lines_ctx = [row for row in lines_ctx if permits_line(row[0])]
 
     mfr_by_mfdev = {m.mf_dev: m.short_name for m in manufacturers}
     mfr_id_by_mfdev = {m.mf_dev: m.id for m in manufacturers}

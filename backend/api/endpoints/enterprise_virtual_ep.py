@@ -9,7 +9,7 @@ import logging
 from typing import List
 from fastapi import APIRouter, Depends, Query, status, HTTPException
 
-from backend.api.endpoints.auth_ep import get_current_user
+from backend.api.endpoints.auth_ep import LineScope, get_current_user, get_line_scope
 from backend.db.models.enterprise_models import (
     EnterpriseVolumeResponse,
     EnterpriseVolumeError
@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 async def resolve_virtual_devices(
     line_id: List[int], session: AsyncSession, range_from=None, range_to=None,
+    scope: LineScope | None = None,
 ) -> tuple[List[dict], dict]:
     """Resolve a mixed virtual/physical line list to enterprise devices.
 
@@ -40,8 +41,11 @@ async def resolve_virtual_devices(
     requested virtual parent it belongs to. A line that is both requested
     and a virtual member contributes to both (previously the virtual parent
     silently stole its volumes, so the line itself got no enterprise data).
+    `scope` drops the lines a branch-restricted user may not see.
     Shared by the plain and streaming endpoints."""
     virtual_lines_config = await get_active_virtual_lines_db(session)
+    if scope is not None:
+        line_id = scope.keep(line_id, virtual_lines_config)
 
     # Separate virtual and physical line IDs (DB-backed, no numeric threshold)
     virtual_line_ids = [lid for lid in line_id if str(lid) in virtual_lines_config]
@@ -123,6 +127,7 @@ class EnterpriseVirtualRouter:
             description="Data granularity: 'daily' or 'hourly'"
         ),
         include_devices: bool = Query(default=True, description="Set false to strip per-device breakdowns (line totals only)"),
+        scope: LineScope | None = Depends(get_line_scope),
         session: AsyncSession = Depends(get_session),
     ) -> List[EnterpriseVolumeResponse]:
         """
@@ -185,7 +190,7 @@ class EnterpriseVirtualRouter:
         try:
             win = request_window(date_from, date_to, period_type)
             devices, physical_to_original = await resolve_virtual_devices(
-                line_id, session, *win,
+                line_id, session, *win, scope=scope,
             )
         except Exception as e:
             logger.error(f"Error resolving virtual lines / mappings: {e}")

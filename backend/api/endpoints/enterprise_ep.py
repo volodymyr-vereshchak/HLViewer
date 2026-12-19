@@ -13,7 +13,7 @@ from datetime import date, datetime
 from typing import Dict, List, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, Query, status, HTTPException, UploadFile, File
-from backend.api.endpoints.auth_ep import get_branch_filter
+from backend.api.endpoints.auth_ep import LineScope, get_branch_filter, get_line_scope
 from backend.api.endpoints.enterprise_virtual_ep import resolve_virtual_devices
 from fastapi.responses import StreamingResponse
 
@@ -23,7 +23,7 @@ from sqlmodel import select
 from backend.db.engine import get_session
 from backend.db.dao.dpd_archive_dao import DpdArchiveDao
 from backend.db.dao.enterprise_dao import EnterpriseDao
-from backend.services import archive_cleanup, dpd_archive_refresh
+from backend.services import archive_cleanup, dpd_archive_refresh, poll_access
 from backend.db.models.enterprise_model import (
     Enterprise,
     EnterpriseCreate,
@@ -105,6 +105,23 @@ async def _reap_poll(task: "asyncio.Task", reported: bool = False) -> None:
         if reported:
             return
         logger.exception("Enterprise poll cleanup failed")
+
+
+def _enterprise_visible(
+    branch_id: Optional[int], branch_ids: Optional[List[int]]
+) -> bool:
+    """The rule the enterprise list applies: a point belongs to its own
+    branch, and one without a branch is shown to unrestricted users only."""
+    return branch_ids is None or branch_id in branch_ids
+
+
+def _visible_assignments(devices: List[dict], scope: Optional[LineScope]) -> List[dict]:
+    """Assignments found by point or by corrector, narrowed to permitted
+    branches. A request by line is scoped by the line instead, so that its
+    total stays the total of the whole line."""
+    if scope is None:
+        return devices
+    return [d for d in devices if d["branch_id"] in scope.branch_ids]
 
 
 class EnterpriseRouter:
@@ -307,9 +324,14 @@ class EnterpriseRouter:
             None, description="Перший день (YYYY-MM-DD). Порожньо — від початку"),
         to_date: Optional[str] = Query(
             None, description="Останній день, включно. Порожньо — до кінця"),
+        branch_ids: list[int] | None = Depends(get_branch_filter),
         session: AsyncSession = Depends(get_session),
     ) -> Dict:
         """What a purge of this range would take. Counts only."""
+        if branch_ids is not None:
+            ent = await EnterpriseDao(session=session).get_by_id(enterprise_id)
+            if ent is None or not _enterprise_visible(ent.branch_id, branch_ids):
+                raise HTTPException(status_code=404, detail="Підприємство не знайдено")
         since, until = self._purge_bounds(from_date, to_date)
         return await archive_cleanup.preview(session, enterprise_id, since, until)
 
@@ -364,6 +386,7 @@ class EnterpriseRouter:
         from_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
         to_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
         session: AsyncSession = Depends(get_session),
+        branch_ids: Optional[List[int]] = Depends(get_branch_filter),
     ) -> StreamingResponse:
         """Poll one enterprise from DPD and store what comes back.
 
@@ -379,6 +402,9 @@ class EnterpriseRouter:
         """
         from backend.db.models.enterprise_model import Enterprise
         from backend.services.enterprise_mappings import _query_assignments_db
+
+        if not await poll_access.enterprise_permitted(session, enterprise_id, branch_ids):
+            raise HTTPException(status_code=404, detail="Підприємство не знайдено")
 
         if from_date and to_date:
             date_from, date_to = parse_date_range(from_date, to_date)
@@ -551,6 +577,7 @@ class EnterpriseRouter:
             "for this; rejected together with virtual=true so deactivated "
             "points can never reach a report"
         )),
+        scope: LineScope | None = Depends(get_line_scope),
         session: AsyncSession = Depends(get_session),
     ) -> StreamingResponse:
         logger.info(
@@ -587,37 +614,38 @@ class EnterpriseRouter:
                         detail="line_id is required with virtual=true"
                     )
                 devices, line_remap = await resolve_virtual_devices(
-                    line_id, session, *win,
+                    line_id, session, *win, scope=scope,
                 )
                 none_volume_as_zero = True
             elif enterprise_id is not None:
                 # The point itself: what is installed there is looked up here,
                 # not taken from a list the browser may have kept since before
                 # the history changed.
-                devices = await get_assignments_for_enterprise_db(
+                devices = _visible_assignments(await get_assignments_for_enterprise_db(
                     enterprise_id, session, range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive,
-                )
+                ), scope)
             elif line_id:
                 # A read: correctors read by modem only (no ДПД codes) are
                 # served too; a live poll skips them in fetch_dpd_volumes.
                 devices = await get_devices_for_lines_db(
-                    line_id, session, range_from=win[0], range_to=win[1],
+                    line_id if scope is None else scope.keep(line_id),
+                    session, range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive, addressable_only=False,
                 )
                 if serNum is not None and chNum is not None:
                     devices = [d for d in devices if d["serNum"] == serNum and d["chNum"] == chNum]
             elif deviceId is not None:
-                devices = await get_assignments_for_device_id_db(
+                devices = _visible_assignments(await get_assignments_for_device_id_db(
                     deviceId, session, range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive,
-                )
+                ), scope)
             elif None not in (serNum, mfDev, typeDev, chNum):
-                devices = await get_assignments_for_device_db(
+                devices = _visible_assignments(await get_assignments_for_device_db(
                     serNum, mfDev, typeDev, chNum, session,
                     range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive,
-                )
+                ), scope)
             else:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -972,6 +1000,7 @@ class EnterpriseRouter:
             "Also resolve DEACTIVATED points — the manual poll screen's "
             "fallback transport; reports never pass it"
         )),
+        scope: LineScope | None = Depends(get_line_scope),
         session: AsyncSession = Depends(get_session),
     ) -> List[EnterpriseVolumeResponse]:
         logger.info(
@@ -999,33 +1028,34 @@ class EnterpriseRouter:
         win = request_window(date_from, date_to, period_type)
         try:
             if enterprise_id is not None:
-                devices = await get_assignments_for_enterprise_db(
+                devices = _visible_assignments(await get_assignments_for_enterprise_db(
                     enterprise_id, session, range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive,
-                )
+                ), scope)
             elif line_id:
                 # A read: correctors read by modem only (no ДПД codes) are
                 # served too; a live poll skips them in fetch_dpd_volumes.
                 devices = await get_devices_for_lines_db(
-                    line_id, session, range_from=win[0], range_to=win[1],
+                    line_id if scope is None else scope.keep(line_id),
+                    session, range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive, addressable_only=False,
                 )
                 if serNum is not None and chNum is not None:
                     devices = [d for d in devices if d["serNum"] == serNum and d["chNum"] == chNum]
             elif deviceId is not None:
-                devices = await get_assignments_for_device_id_db(
+                devices = _visible_assignments(await get_assignments_for_device_id_db(
                     deviceId, session, range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive,
-                )
+                ), scope)
             else:
                 # No line_id — lookup by full device identity. A corrector that
                 # moved has one assignment per point it served, so the range
                 # decides which of them answer.
-                devices = await get_assignments_for_device_db(
+                devices = _visible_assignments(await get_assignments_for_device_db(
                     serNum, mfDev, typeDev, chNum, session,
                     range_from=win[0], range_to=win[1],
                     include_inactive=include_inactive,
-                )
+                ), scope)
                 if not devices:
                     logger.warning(f"No enterprise found: serNum={serNum} mfDev={mfDev} typeDev={typeDev} chNum={chNum}")
                     return []
@@ -1065,7 +1095,9 @@ class EnterpriseRouter:
         )
         return result
 
-    async def get_all_enterprises_excel(self) -> List[EnterpriseMapping]:
+    async def get_all_enterprises_excel(
+        self, scope: LineScope | None = Depends(get_line_scope),
+    ) -> List[EnterpriseMapping]:
         """Legacy endpoint: read from Excel."""
         logger.info("Fetching all enterprise mappings (Excel)")
 
@@ -1091,6 +1123,10 @@ class EnterpriseRouter:
         result = []
         for _, row in df.iterrows():
             line_id_val = None if pd.isna(row["line_id"]) else int(row["line_id"])
+            # The file knows no branches, only lines: a row without a line
+            # cannot be placed and is left out for a restricted user.
+            if scope is not None and not scope.permits_line(line_id_val):
+                continue
             result.append(
                 EnterpriseMapping(
                     line_id=line_id_val,
@@ -1295,7 +1331,9 @@ class PhoneFromDpd(BaseModel):
     summary="Look up the modem number ДПД keeps for this site's corrector",
 )
 async def phone_from_dpd(
-    enterprise_id: int, session: AsyncSession = Depends(get_session)
+    enterprise_id: int,
+    branch_ids: list[int] | None = Depends(get_branch_filter),
+    session: AsyncSession = Depends(get_session),
 ):
     """The modem number from ДПД's own card of the fitted corrector.
 
@@ -1317,7 +1355,7 @@ async def phone_from_dpd(
 
     dao = EnterpriseDao(session=session)
     ent = await dao.get_by_id(enterprise_id)
-    if not ent:
+    if not ent or not _enterprise_visible(ent.branch_id, branch_ids):
         raise HTTPException(status_code=404, detail="Підприємство не знайдено")
     fitted = next(
         (d for d in reversed(await dao.get_history_resolved(enterprise_id))
@@ -1437,8 +1475,9 @@ def _xlsx_response(wb, filename: str) -> StreamingResponse:
     summary="Download Excel template for enterprise import",
     response_class=StreamingResponse,
 )
-async def download_template():
-    wb = await enterprise_excel.build_template_workbook()
+async def download_template(scope: LineScope | None = Depends(get_line_scope)):
+    wb = await enterprise_excel.build_template_workbook(
+        permits_line=None if scope is None else scope.permits_line)
     return _xlsx_response(wb, "enterprise_template.xlsx")
 
 
@@ -1447,8 +1486,10 @@ async def download_template():
     summary="Export current enterprises from DB to Excel",
     response_class=StreamingResponse,
 )
-async def export_enterprises():
-    wb = await enterprise_excel.build_export_workbook()
+async def export_enterprises(scope: LineScope | None = Depends(get_line_scope)):
+    wb = await enterprise_excel.build_export_workbook(
+        branch_ids=None if scope is None else sorted(scope.branch_ids),
+        permits_line=None if scope is None else scope.permits_line)
     return _xlsx_response(wb, "enterprise_export.xlsx")
 
 

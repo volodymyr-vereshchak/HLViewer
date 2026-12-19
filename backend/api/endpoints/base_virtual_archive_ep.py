@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from backend.api.endpoints.auth_ep import get_current_user
+from backend.api.endpoints.auth_ep import LineScope, get_current_user, get_line_scope
 from backend.db.dao.dpd_line_dao import DpdLineArchiveDao
 from backend.db.engine import get_session
 from backend.db.models.dpd_line_model import DpdLine
@@ -52,6 +52,7 @@ class BaseVirtualArchiveRouter:
         from_date: datetime = Query(None, description="Start date/time"),
         to_date: datetime = Query(None, description="End date/time"),
         line_id: List[int] = Query(None, description="List of line IDs (virtual IDs supported)"),
+        scope: LineScope | None = Depends(get_line_scope),
         session: AsyncSession = Depends(get_session),
     ):
         # Both ends required, no cap on the length — see BaseArchiveRouter.
@@ -62,7 +63,20 @@ class BaseVirtualArchiveRouter:
             line_id = []
 
         virtual_lines = await get_active_virtual_lines_db(session)
+        if scope is not None:
+            # Without line_id the endpoint answers with physical lines only,
+            # so a restricted user gets the permitted ones of those.
+            line_id = (
+                scope.keep(line_id, virtual_lines) if line_id
+                else sorted(scope.physical_ids)
+            )
+            if not line_id:
+                return []
         physical_line_ids = await resolve_virtual_to_physical_db(line_id, session)
+        if line_id and not physical_line_ids:
+            # Rings without members: [] would reach the DAO as "no filter" and
+            # read the whole table.
+            return []
         archive_dao = self.archive_dao(session=session)
         archives = list(
             await archive_dao.get_range(from_date, to_date, physical_line_ids)

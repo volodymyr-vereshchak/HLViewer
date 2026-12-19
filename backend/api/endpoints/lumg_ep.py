@@ -227,7 +227,16 @@ class LumgRouter:
         await session.delete(data_path)
         await session.commit()
 
-    async def get_eis_codes(self, lumg_id: int, session: AsyncSession = Depends(get_session)):
+    async def get_eis_codes(
+        self,
+        lumg_id: int,
+        branch_ids: list[int] | None = Depends(get_branch_filter),
+        session: AsyncSession = Depends(get_session),
+    ):
+        if branch_ids is not None:
+            lumg = await session.get(Lumg, lumg_id)
+            if lumg is None or lumg.branch_id not in branch_ids:
+                return []
         result = await session.execute(
             select(LumgEisCode).where(LumgEisCode.lumg_id == lumg_id)
         )

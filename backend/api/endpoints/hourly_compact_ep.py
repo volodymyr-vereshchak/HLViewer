@@ -30,7 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from backend.api.endpoints.auth_ep import get_allowed_line_ids, get_branch_filter
+from backend.api.endpoints.auth_ep import LineScope, get_line_scope
 from backend.db.dao.dpd_line_dao import DpdLineArchiveDao
 from backend.db.dao.hourly_archive_dao import HourlyArchiveDao
 from backend.db.engine import get_session
@@ -68,8 +68,7 @@ async def get_hourly_compact(
     hours: Optional[List[int]] = Query(
         None, description="Тільки ці години доби (0–23); без параметра — усі"
     ),
-    allowed_line_ids: Optional[List[int]] = Depends(get_allowed_line_ids),
-    allowed_branches: Optional[List[int]] = Depends(get_branch_filter),
+    scope: Optional[LineScope] = Depends(get_line_scope),
     session: AsyncSession = Depends(get_session),
 ):
     if not from_date or not to_date:
@@ -82,6 +81,10 @@ async def get_hourly_compact(
     # Кільце просять під його власним id, а читають архіви його учасників —
     # тому кожен учасник несе список кілець, у які має потрапити його об'єм.
     virtual_config = await get_active_virtual_lines_db(session)
+    # The same rights as the other archive endpoints. A ring with a member the
+    # user may not see is dropped whole: the total over the rest would be wrong.
+    if scope is not None:
+        line_id = scope.keep(line_id, virtual_config)
     ring_of: dict[int, List[int]] = {}
     direct: set[int] = set()
     # Deduplicated: a repeated id would otherwise add its member's volume to
@@ -97,16 +100,8 @@ async def get_hourly_compact(
     wanted = direct | set(ring_of)
     # Лінії ДПД живуть в іншій таблиці — розділяємо за наявністю в dpd_line.
     dpd_stmt = select(DpdLine.id).where(DpdLine.id.in_(wanted))
-    if allowed_branches is not None:
-        dpd_stmt = dpd_stmt.where(DpdLine.branch_id.in_(allowed_branches))
     dpd_ids = set((await session.execute(dpd_stmt)).scalars())
     physical_ids = wanted - dpd_ids
-    # Ті самі права, що й у /hourly/ і /hourly_dpd/, причому й для учасників
-    # кільця. Кільце не виходить за межі ЛУМГ, а ЛУМГ належить одній філії —
-    # тож той, кому видно кільце, бачить і всіх його учасників, і це звуження
-    # не може відрізати нічого в законного користувача.
-    if allowed_line_ids is not None:
-        physical_ids &= set(allowed_line_ids)
 
     rows: List[tuple] = []
     if physical_ids:

@@ -398,7 +398,16 @@ class DpdLineRouter:
         task.add_done_callback(_init_tasks.discard)
         return {"started": True}
 
-    async def init_status(self, dl_id: int) -> dict:
+    async def init_status(
+        self,
+        dl_id: int,
+        allowed_branches: Optional[list[int]] = Depends(get_branch_filter),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict:
+        if allowed_branches is not None:
+            line = await session.get(DpdLine, dl_id)
+            if not line or line.branch_id not in allowed_branches:
+                raise HTTPException(status_code=404, detail="DPD line not found")
         return await dpd_line_refresh.read_status(dl_id)
 
     # ── archive purge ─────────────────────────────────────────────────────────
@@ -427,10 +436,13 @@ class DpdLineRouter:
             None, description="Перша комерційна доба, включно. Порожньо — від початку"),
         to_date: Optional[date] = Query(
             None, description="Остання комерційна доба, включно. Порожньо — до кінця"),
+        allowed_branches: Optional[list[int]] = Depends(get_branch_filter),
         session: AsyncSession = Depends(get_session),
     ) -> dict:
         line = await session.get(DpdLine, dl_id)
-        if not line:
+        if not line or (
+            allowed_branches is not None and line.branch_id not in allowed_branches
+        ):
             raise HTTPException(status_code=404, detail="DPD line not found")
         self._purge_range(from_date, to_date, removing=False)
         return {

@@ -12,6 +12,7 @@ import logging
 import os
 import secrets
 import string
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from backend.db.dao.app_user_dao import AppUserDao
+from backend.db.dao.dpd_line_dao import DpdLineDao
 from backend.db.engine import async_session_factory, get_session
 from backend.services.ldap_auth import ldap_authenticate, ldap_enabled
 from backend.db.models.app_user_model import AppUser, AppUserRead
@@ -382,6 +384,57 @@ async def get_allowed_line_ids(
         select(Line.id).where(Line.gas_volume_calc_id.in_(calc_ids))
     )).scalars())
     return line_ids
+
+
+@dataclass(frozen=True)
+class LineScope:
+    """What a branch-restricted user may read, over all three kinds of line.
+
+    A DPD line and a ring carry their own branch_id. A ring is shown only when
+    its branch AND every one of its members are permitted: nothing in the API
+    stops a ring from reaching into another branch, and its total would then
+    either disclose that branch's volumes or, summed over the permitted
+    members alone, be silently wrong.
+    """
+
+    branch_ids: frozenset[int]
+    physical_ids: frozenset[int]
+    dpd_ids: frozenset[int]
+
+    def permits_line(self, line_id: Optional[int]) -> bool:
+        return line_id in self.physical_ids or line_id in self.dpd_ids
+
+    def permits_ring(self, ring: dict) -> bool:
+        """`ring` is an entry of get_active_virtual_lines_db()."""
+        return ring.get("branch_id") in self.branch_ids and all(
+            self.permits_line(member) for member in ring["physical_line_ids"]
+        )
+
+    def keep(self, line_ids: List[int], rings: Optional[dict] = None) -> List[int]:
+        """The permitted ids of a request; the rest are dropped silently. Ids
+        of `rings` (keyed by str(id)) are judged as rings."""
+        rings = rings or {}
+        return [
+            lid for lid in line_ids
+            if (self.permits_ring(rings[str(lid)]) if str(lid) in rings
+                else self.permits_line(lid))
+        ]
+
+
+async def get_line_scope(
+    branch_ids: list[int] | None = Depends(get_branch_filter),
+    allowed_line_ids: list[int] | None = Depends(get_allowed_line_ids),
+    session: AsyncSession = Depends(get_session),
+) -> LineScope | None:
+    """get_allowed_line_ids widened to DPD lines and rings. None = no restrictions."""
+    if branch_ids is None:
+        return None
+    dpd_lines = await DpdLineDao(session).get_all(branch_ids=branch_ids)
+    return LineScope(
+        branch_ids=frozenset(branch_ids),
+        physical_ids=frozenset(allowed_line_ids or []),
+        dpd_ids=frozenset(line.id for line in dpd_lines),
+    )
 
 
 # ── schemas ───────────────────────────────────────────────────────────────────

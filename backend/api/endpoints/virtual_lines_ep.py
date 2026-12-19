@@ -11,7 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from sqlalchemy import delete as sa_delete
 
-from backend.api.endpoints.auth_ep import get_current_user
+from backend.api.endpoints.auth_ep import (
+    LineScope, get_current_user, get_line_scope, require_admin,
+)
 from backend.db.engine import get_session
 from backend.db.dao.line_dao import LineDao
 from backend.db.models.grmu_branch_model import (
@@ -63,6 +65,8 @@ class VirtualLinesRouter:
             tags=["virtual_lines"],
             endpoint=self.validate_configuration,
             methods=["GET"],
+            # A configuration check: it names the member lines of every branch.
+            dependencies=[Depends(require_admin)],
             response_model=VirtualLinesValidationResponse,
             status_code=status.HTTP_200_OK,
             summary="Validate virtual lines configuration",
@@ -109,7 +113,9 @@ class VirtualLinesRouter:
         )
 
     async def get_visible_lines(
-        self, session: AsyncSession = Depends(get_session)
+        self,
+        scope: LineScope | None = Depends(get_line_scope),
+        session: AsyncSession = Depends(get_session),
     ) -> List[VisibleLineResponse]:
         """
         Get list of lines visible in frontend.
@@ -127,6 +133,21 @@ class VirtualLinesRouter:
             physical_in_rings = get_physical_lines_in_rings()
 
         all_physical_lines = await LineDao(session=session).get_all()
+
+        if scope is not None:
+            db_virtual_lines = {
+                vl_id: ring for vl_id, ring in db_virtual_lines.items()
+                if scope.permits_ring(ring)
+            }
+            # Only the rings this user is shown may replace their members: a
+            # line must not vanish into a ring that is not in the answer.
+            physical_in_rings = {
+                member for ring in db_virtual_lines.values()
+                for member in ring["physical_line_ids"]
+            }
+            all_physical_lines = [
+                line for line in all_physical_lines if scope.permits_line(line.id)
+            ]
 
         result = []
 
@@ -185,6 +206,7 @@ class VirtualLinesRouter:
         self,
         include_in_trends: bool = None,
         branch_id: int = None,
+        scope: LineScope | None = Depends(get_line_scope),
         session: AsyncSession = Depends(get_session),
     ) -> List[VirtualLineList]:
         """List all virtual lines with their physical line members."""
@@ -209,6 +231,10 @@ class VirtualLinesRouter:
                 m.line_id if m.line_id is not None else m.dpd_line_id
                 for m in members.scalars().all()
             ]
+            if scope is not None and not scope.permits_ring(
+                {"branch_id": vl.branch_id, "physical_line_ids": physical_ids}
+            ):
+                continue
             item = VirtualLineList(
                 **vl.model_dump(exclude={"members", "branch", "lumg"}),
                 physical_line_ids=physical_ids,

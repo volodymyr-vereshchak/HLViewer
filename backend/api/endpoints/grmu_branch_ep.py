@@ -39,7 +39,7 @@ from backend.db.models.grmu_branch_model import (
     GrmuBranchDpdCredentialUpdate,
 )
 from backend.api.endpoints.auth_ep import get_branch_filter, require_admin
-from backend.db.models.app_user_model import AppUser
+from backend.db.models.app_user_model import AppUser, AppUserBranchAccess
 from backend.db.models.lumg_model import Lumg
 from backend.hl_engine.config_reader import ConfigReader
 from backend.utils.path_utils import resolve_stored_path
@@ -78,9 +78,13 @@ async def list_branches(
     response_model=GrmuBranchList,
     summary="Get a single branch by ID",
 )
-async def get_branch(branch_id: int, session: AsyncSession = Depends(get_session)):
+async def get_branch(
+    branch_id: int,
+    branch_ids: list[int] | None = Depends(get_branch_filter),
+    session: AsyncSession = Depends(get_session),
+):
     branch = await session.get(GrmuBranch, branch_id)
-    if not branch:
+    if not branch or (branch_ids is not None and branch_id not in branch_ids):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Branch not found")
     return branch
 
@@ -99,15 +103,85 @@ async def create_branch(data: GrmuBranchCreate, session: AsyncSession = Depends(
     return branch
 
 
+#: How many users a refusal names before it only gives the total.
+_NAMED_USERS = 5
+#: Key of the advisory lock that lets one branch deletion run at a time.
+_BRANCH_DELETE_LOCK = 7140231
+
+
+async def _lock_for_delete(session: AsyncSession, branch_id: int) -> None:
+    """Hold the access lists still until the deletion commits or rolls back.
+
+    Deletions queue up behind one lock: two at once, each taking one of a
+    user's two branches, would each see the other branch still there. The
+    access rows go before the branch, the order a save in the user form takes
+    them in, so the two cannot deadlock; locking the branch then keeps it from
+    being given to anybody new."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"), {"key": _BRANCH_DELETE_LOCK}
+    )
+    await session.execute(
+        select(AppUserBranchAccess.id)
+        .where(AppUserBranchAccess.branch_id == branch_id)
+        .order_by(AppUserBranchAccess.id)
+        .with_for_update()
+    )
+    await session.execute(
+        select(GrmuBranch.id).where(GrmuBranch.id == branch_id).with_for_update()
+    )
+
+
+async def _users_with_only(session: AsyncSession, branch_id: int) -> List[AppUser]:
+    """Accounts whose access list is this branch and nothing else.
+
+    Deactivated ones count, since they can be switched on again, and so do
+    admins: the list does not bind them now, but it will once the role is
+    changed."""
+    other = select(AppUserBranchAccess.user_id).where(
+        AppUserBranchAccess.branch_id != branch_id
+    )
+    stmt = (
+        select(AppUser)
+        .join(AppUserBranchAccess, AppUserBranchAccess.user_id == AppUser.id)
+        .where(AppUserBranchAccess.branch_id == branch_id, AppUser.id.not_in(other))
+        .order_by(AppUser.username)
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+def _only_branch_message(branch_name: str, users: List[AppUser]) -> str:
+    names = ", ".join(
+        f"{u.username} ({u.display_name})"
+        if u.display_name and u.display_name != u.username else u.username
+        for u in users[:_NAMED_USERS]
+    )
+    if len(users) > _NAMED_USERS:
+        names += f" та інші (усього {len(users)})"
+    return (
+        f"Не можна видалити філію «{branch_name}»: це єдина дозволена філія "
+        f"для користувачів: {names}. Без неї вони отримали б доступ до всіх "
+        f"філій. Спершу змініть їм доступ у розділі «Користувачі»."
+    )
+
+
 @router.delete(
     "/{branch_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a branch",
 )
 async def delete_branch(branch_id: int, session: AsyncSession = Depends(get_session)):
-    exists = await session.get(GrmuBranch, branch_id)
-    if not exists:
+    await _lock_for_delete(session, branch_id)
+    branch = await session.get(GrmuBranch, branch_id)
+    if not branch:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Branch not found")
+    # The access rows go with the branch, and an empty list means "no
+    # restriction": a user left without any would see every branch.
+    users = await _users_with_only(session, branch_id)
+    if users:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_only_branch_message(branch.name, users),
+        )
     await session.execute(text("DELETE FROM grmu_branch WHERE id = :id"), {"id": branch_id})
     await session.commit()
 
@@ -138,7 +212,13 @@ async def update_branch(branch_id: int, data: GrmuBranchUpdate, session: AsyncSe
     response_model=List[GrmuBranchDeviceMappingList],
     summary="Get device mappings for a branch (replaces Excel)",
 )
-async def get_device_mappings(branch_id: int, session: AsyncSession = Depends(get_session)):
+async def get_device_mappings(
+    branch_id: int,
+    branch_ids: list[int] | None = Depends(get_branch_filter),
+    session: AsyncSession = Depends(get_session),
+):
+    if branch_ids is not None and branch_id not in branch_ids:
+        return []
     rows = await get_all_mappings(session, branch_id=branch_id)
     return rows
 
@@ -150,9 +230,12 @@ async def get_device_mappings(branch_id: int, session: AsyncSession = Depends(ge
 )
 async def get_all_device_mappings(
     branch_id: Optional[int] = Query(default=None, description="Optional branch filter"),
+    branch_ids: list[int] | None = Depends(get_branch_filter),
     session: AsyncSession = Depends(get_session),
 ):
     rows = await get_all_mappings(session, branch_id=branch_id)
+    if branch_ids is not None:
+        rows = [row for row in rows if row.branch_id in branch_ids]
     return rows
 
 

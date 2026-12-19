@@ -9,7 +9,9 @@ Who may do what: settings are administrative, but **asking for an
 out-of-turn poll is not** — that was a deliberate decision, because the person
 who notices a device has gone quiet is rarely the person with the admin role.
 The write is admitted by name in the auth middleware; every other write here
-stays admin-only by default.
+stays admin-only by default. A user limited to certain branches may poll,
+cancel, watch and read journals only for the sites of those branches; anything
+else is a 404 (`services/poll_access.py`).
 """
 from datetime import datetime
 from typing import List, Optional
@@ -20,12 +22,14 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.endpoints.auth_ep import get_current_user, require_admin
+from backend.api.endpoints.auth_ep import (
+    get_branch_filter, get_current_user, require_admin,
+)
 from backend.db.dao.polling_dao import PollingDao
 from backend.db.engine import get_session
 from backend.db.models.app_user_model import AppUser
 from backend.db.models.polling_model import PollDevice
-from backend.services import poll_journal
+from backend.services import poll_access, poll_journal
 from backend.services.agent_installer import find_installer
 from backend.services import agent_version
 from backend.services.poll_validation import (
@@ -312,10 +316,16 @@ def _clean(payload: dict) -> dict:
 # ── Device cards ──────────────────────────────────────────────────────────────
 
 @router.get("/devices", response_model=List[PollDeviceRead])
-async def list_devices(session: AsyncSession = Depends(get_session)):
+async def list_devices(
+    session: AsyncSession = Depends(get_session),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
+):
     """Readable by anyone signed in: which devices are polled, by whom, and
     when each last answered is an operational question, not an admin one."""
-    return [_read(row) for row in await PollingDao(session).list_devices()]
+    rows = await PollingDao(session).list_devices()
+    visible = await poll_access.permitted_cards(
+        session, [row["card"] for row in rows], branch_ids)
+    return [_read(row) for row in rows if row["card"].id in visible]
 
 
 @router.post(
@@ -411,8 +421,9 @@ async def request_poll(
     cancel: bool = False,
     session: AsyncSession = Depends(get_session),
     user: AppUser = Depends(get_current_user),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
 ):
-    """Ask for an out-of-turn poll — allowed to any signed-in user.
+    """Ask for an out-of-turn poll — allowed to any user who may see the site.
 
     202, not 200: nothing starts here. The modem is on somebody else's
     machine, and the request is picked up when that agent next asks for its
@@ -421,7 +432,9 @@ async def request_poll(
     """
     dao = PollingDao(session)
     card = await dao.get_device(device_id)
-    if card is None:
+    if card is None or card.id not in await poll_access.permitted_cards(
+        session, [card], branch_ids
+    ):
         raise HTTPException(status_code=404, detail="Картку опитування не знайдено")
     if cancel:
         await dao.cancel_manual(card)
@@ -451,6 +464,7 @@ async def poll_enterprise(
     enterprise_id: int,
     session: AsyncSession = Depends(get_session),
     user: AppUser = Depends(get_current_user),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
 ):
     """Poll this enterprise over its modem, now.
 
@@ -467,6 +481,8 @@ async def poll_enterprise(
     here is the request; the agent picks it up within seconds and the screen
     follows it through the session log.
     """
+    if not await poll_access.enterprise_permitted(session, enterprise_id, branch_ids):
+        raise HTTPException(status_code=404, detail="Підприємство не знайдено")
     dao = PollingDao(session)
     card = await dao.gsm_of_enterprise(enterprise_id)
     if card is None:
@@ -549,6 +565,7 @@ async def cancel_enterprise_poll(
     enterprise_id: int,
     session: AsyncSession = Depends(get_session),
     _: AppUser = Depends(get_current_user),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
 ):
     """Stop a poll that was started by mistake.
 
@@ -569,6 +586,8 @@ async def cancel_enterprise_poll(
     The readings are not lost — they are still in the corrector, and the next
     poll reads them. A cancelled call costs the minutes it ran, not any data.
     """
+    if not await poll_access.enterprise_permitted(session, enterprise_id, branch_ids):
+        raise HTTPException(status_code=404, detail="Підприємство не знайдено")
     dao = PollingDao(session)
     card = await dao.gsm_of_enterprise(enterprise_id)
     if card is None:
@@ -648,6 +667,7 @@ async def watch_enterprise_poll(
     after_seq: int = 0,
     session: AsyncSession = Depends(get_session),
     _: AppUser = Depends(get_current_user),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
 ):
     """Follow a poll as it happens, one screen-refresh at a time.
 
@@ -659,6 +679,8 @@ async def watch_enterprise_poll(
     to notice; anything else is the outcome of the last session — which is
     what an operator who walked away and came back needs to see.
     """
+    if not await poll_access.enterprise_permitted(session, enterprise_id, branch_ids):
+        raise HTTPException(status_code=404, detail="Підприємство не знайдено")
     dao = PollingDao(session)
     card = await dao.gsm_of_enterprise(enterprise_id)
     if card is None:
@@ -793,6 +815,7 @@ class PollJournal(BaseModel):
 async def device_debug_log(
     device_id: int,
     session: AsyncSession = Depends(get_session),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
 ):
     """The same call, frame by frame — for whoever has to find out why.
 
@@ -807,6 +830,8 @@ async def device_debug_log(
     path = poll_journal.debug_path(poll_journal.journal_path(
         backend_settings["POLL_LOG_DIR"], card.enterprise_id, card.id
     ))
+    if not await poll_access.journal_permitted(session, card, branch_ids, path):
+        raise HTTPException(status_code=404, detail="Картку опитування не знайдено")
     text = poll_journal.read(path, poll_journal.MAX_DEBUG_BYTES)
     return PollJournal(
         poll_device_id=device_id,
@@ -820,6 +845,7 @@ async def device_debug_log(
 async def read_last_log(
     device_id: int,
     session: AsyncSession = Depends(get_session),
+    branch_ids: Optional[List[int]] = Depends(get_branch_filter),
 ):
     """What the last session did — after the live log has been wiped.
 
@@ -834,6 +860,8 @@ async def read_last_log(
     path = poll_journal.journal_path(
         backend_settings["POLL_LOG_DIR"], card.enterprise_id, card.id
     )
+    if not await poll_access.journal_permitted(session, card, branch_ids, path):
+        raise HTTPException(status_code=404, detail="Картку опитування не знайдено")
     text = poll_journal.read(path)
     return PollJournal(
         poll_device_id=device_id,
