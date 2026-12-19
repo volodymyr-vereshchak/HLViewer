@@ -79,8 +79,12 @@ class SysArchiveDao(BasicDao):
             statement = statement.where(f)
 
         order_col = self._ORDER_COLUMNS.get(order_by, self.model.period)
+        # Many events share one timestamp (or name, or value). Without a unique
+        # last key Postgres may order the ties differently for each page, and a
+        # row would repeat on one page and be missing from another.
+        sort_keys = (order_col, self.model.id)
         statement = statement.order_by(
-            order_col.desc() if order_dir == "desc" else order_col.asc()
+            *(key.desc() if order_dir == "desc" else key.asc() for key in sort_keys)
         )
         statement = statement.offset(max(skip, 0)).limit(max(min(limit, 500), 1))
 
