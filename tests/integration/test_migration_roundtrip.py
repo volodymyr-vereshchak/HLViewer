@@ -17,8 +17,16 @@ from pathlib import Path
 import asyncpg
 import pytest
 
+from tests import db_guard
+
 BACKEND = Path(__file__).parents[2] / "backend"
 DB_NAME = "hostlib_migrations_test"
+
+
+async def _drop_database(conn) -> None:
+    # Dropped from a connection to `postgres`, so it is the target that counts.
+    name = db_guard.check_name(DB_NAME)
+    await conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
 async def _admin_connection():
@@ -35,14 +43,14 @@ async def _admin_connection():
 async def migrations_db():
     conn = await _admin_connection()
     try:
-        await conn.execute(f'DROP DATABASE IF EXISTS "{DB_NAME}" WITH (FORCE)')
+        await _drop_database(conn)
         await conn.execute(f'CREATE DATABASE "{DB_NAME}"')
     finally:
         await conn.close()
     yield DB_NAME
     conn = await _admin_connection()
     try:
-        await conn.execute(f'DROP DATABASE IF EXISTS "{DB_NAME}" WITH (FORCE)')
+        await _drop_database(conn)
     finally:
         await conn.close()
 
@@ -50,7 +58,8 @@ async def migrations_db():
 def _alembic(db_name: str, *args: str) -> None:
     env = {**os.environ, "POSTGRES_DB": db_name}
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
+        # alembic, asking its own connection for the name of the database.
+        [sys.executable, db_guard.__file__, db_name, *args],
         cwd=BACKEND,
         env=env,
         capture_output=True,

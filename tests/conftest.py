@@ -8,6 +8,10 @@ import time** (module-level `DbEngine()` singleton). Therefore every env
 override below MUST happen before the first `backend.*` import — otherwise the
 app engine would silently point at the developer/production database.
 
+An environment set in time is not taken for granted: tests/db_guard.py stops the
+run when the application was imported earlier (by a plugin, say), and asks the
+database for its name on every connection and before everything destructive.
+
 Isolation model
 ===============
 - One test database (`hostlib_test_db` by default) is (re)created per session:
@@ -47,12 +51,11 @@ os.environ.setdefault("POSTGRES_USER", "postgres")
 os.environ.setdefault("POSTGRES_PASSWORD", "postgres")
 
 # 3) Fail-closed guard: never run the suite against a non-test database.
-_TEST_DB = os.environ["POSTGRES_DB"]
-if "test" not in _TEST_DB.lower():
-    raise RuntimeError(
-        f"Refusing to run tests against database '{_TEST_DB}': the name must "
-        "contain 'test' (set TEST_POSTGRES_DB to override the default)."
-    )
+from tests import db_guard  # noqa: E402  (imports nothing of the application)
+
+_TEST_DB = db_guard.check_name(os.environ["POSTGRES_DB"])  # from TEST_POSTGRES_DB
+db_guard.check_not_loaded()
+db_guard.install(_TEST_DB)
 
 # ── Only now is it safe to import application modules ─────────────────────────
 import asyncpg  # noqa: E402
@@ -66,6 +69,37 @@ from backend.api.main import app  # noqa: E402  (imports every router → every 
 from backend.api.endpoints.auth_ep import hash_password  # noqa: E402
 from backend.db.engine import _db, async_session_factory  # noqa: E402
 from backend.db.models.app_user_model import AppUser  # noqa: E402
+from backend.settings import backend_settings  # noqa: E402
+
+
+def _check_application() -> None:
+    db_guard.check_application(
+        backend_settings.get("POSTGRES_DB"), (_db.engine, _db.update_engine), _TEST_DB
+    )
+
+
+_check_application()
+
+
+def _stop_if_refused() -> None:
+    if db_guard.refusal:
+        pytest.exit(db_guard.refusal, returncode=db_guard.EXIT_CODE)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _stop_if_refused()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    # Whatever became of the exception: the application may have swallowed it.
+    # Not right after the test body, so that the guard's own tests can clean up
+    # the refusals they provoke; a refused connection is closed at once anyway.
+    report = yield
+    if call.when != "call":
+        _stop_if_refused()
+    return report
 
 
 # ── Test users (seeded per test via seed_users) ───────────────────────────────
@@ -124,9 +158,11 @@ async def _recreate_schema() -> None:
     engine = create_async_engine(_test_db_url())
     try:
         async with engine.begin() as conn:
+            await db_guard.verify(conn, _TEST_DB)
             await conn.execute(text("DROP SCHEMA public CASCADE"))
             await conn.execute(text("CREATE SCHEMA public"))
         async with engine.begin() as conn:
+            await db_guard.verify(conn, _TEST_DB)
             await conn.run_sync(SQLModel.metadata.create_all)
     finally:
         await engine.dispose()
@@ -153,10 +189,16 @@ async def clean_db(_test_database):
     reused by a test with a different key order."""
     await _db.engine.dispose()
     await _db.update_engine.dispose()
+    _check_application()
+    for engine in (_db.engine, _db.update_engine):
+        async with engine.connect() as conn:
+            await db_guard.verify(conn, _TEST_DB)
     tables = ", ".join(
         f'"{t.name}"' for t in reversed(SQLModel.metadata.sorted_tables)
     )
     async with async_session_factory() as session:
+        # The very connection that truncates.
+        await db_guard.verify(session, _TEST_DB)
         await session.execute(
             text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE")
         )
