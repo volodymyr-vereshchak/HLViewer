@@ -19,7 +19,7 @@ from backend.db.models.gas_volume_calc_model import GasVolumeCalc
 from backend.db.models.grmu_branch_model import GrmuBranch
 from backend.db.models.line_model import Line
 from backend.db.models.lumg_model import Lumg
-from backend.services import line_archive_cleanup
+from backend.services import integrity_messages, line_archive_cleanup
 
 
 class LineRouter:
@@ -175,11 +175,20 @@ class LineRouter:
         try:
             line_db = await LineDao(session=session).create_item(line)
         except DatabaseIntegrityError as e:
-            raise HTTPException(status_code=409, detail=str(e))
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.line_message(session, e, line),
+            )
         return line_db
 
     async def update_line(self, line_id: int, line: LineUpdate, session: AsyncSession = Depends(get_session)):
-        line_db = await LineDao(session=session).update_by_id(line_id, line)
+        try:
+            line_db = await LineDao(session=session).update_by_id(line_id, line)
+        except DatabaseIntegrityError as e:
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.line_message(session, e, line, line_id),
+            )
         if not line_db:
             raise HTTPException(status_code=404, detail="Line not found")
         return line_db

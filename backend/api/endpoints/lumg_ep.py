@@ -57,6 +57,7 @@ from backend.api.endpoints.auth_ep import get_branch_filter
 from backend.db.dao.custom_exceptions import DatabaseIntegrityError
 from backend.db.dao.lumg_dao import LumgDao
 from backend.db.engine import get_session
+from backend.services import integrity_messages
 from backend.utils.path_utils import resolve_stored_path
 from backend.db.models import LumgCreate, LumgList
 from backend.db.models.lumg_model import (
@@ -172,13 +173,22 @@ class LumgRouter:
 
     async def create_lumg(self, lumg: LumgCreate, session: AsyncSession = Depends(get_session)):
         try:
-            lumg = await LumgDao(session=session).create_item(lumg)
+            lumg_db = await LumgDao(session=session).create_item(lumg)
         except DatabaseIntegrityError as e:
-            raise HTTPException(status_code=409, detail=str(e))
-        return lumg
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.lumg_message(session, e, lumg),
+            )
+        return lumg_db
 
     async def update_lumg(self, lumg_id: int, lumg: LumgUpdate, session: AsyncSession = Depends(get_session)):
-        lumg_db = await LumgDao(session=session).update_by_id(lumg_id, lumg)
+        try:
+            lumg_db = await LumgDao(session=session).update_by_id(lumg_id, lumg)
+        except DatabaseIntegrityError as e:
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.lumg_message(session, e, lumg, lumg_id),
+            )
         if not lumg_db:
             raise HTTPException(status_code=404, detail="Lumg not found")
         return lumg_db

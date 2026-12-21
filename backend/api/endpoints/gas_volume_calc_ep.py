@@ -8,6 +8,7 @@ from backend.db.dao.gas_volume_calc_dao import GasVolumeCalcDao
 from backend.db.engine import get_session
 from backend.db.models import GasVolumeCalcList, GasVolumeCalcCreate
 from backend.db.models.gas_volume_calc_model import GasVolumeCalc, GasVolumeCalcUpdate
+from backend.services import integrity_messages
 
 
 class GasVolumeCalcRouter:
@@ -69,7 +70,10 @@ class GasVolumeCalcRouter:
         try:
             gas_volume_calc = await GasVolumeCalcDao(session=session).create_item(gvc)
         except DatabaseIntegrityError as e:
-            raise HTTPException(status_code=409, detail=str(e))
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.calc_message(session, e, gvc),
+            )
         return gas_volume_calc
 
     async def update_gas_volume_calc(
@@ -78,9 +82,16 @@ class GasVolumeCalcRouter:
         gas_volume_calc: GasVolumeCalcUpdate,
         session: AsyncSession = Depends(get_session),
     ):
-        gas_volume_calc_db = await GasVolumeCalcDao(session=session).update_by_id(
-            gas_volume_calc_id, gas_volume_calc
-        )
+        try:
+            gas_volume_calc_db = await GasVolumeCalcDao(session=session).update_by_id(
+                gas_volume_calc_id, gas_volume_calc
+            )
+        except DatabaseIntegrityError as e:
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.calc_message(
+                    session, e, gas_volume_calc, gas_volume_calc_id),
+            )
         if not gas_volume_calc_db:
             raise HTTPException(status_code=404, detail="Gas volume calc not found")
         return gas_volume_calc_db

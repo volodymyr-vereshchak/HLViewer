@@ -284,6 +284,9 @@ class BasicDao:
                 self.session.add(item_db)
                 await self.session.commit()
                 await self.session.refresh(item_db)
+            except IntegrityError as e:
+                await self.session.rollback()
+                raise DatabaseIntegrityError(str(e.orig)) from e
             except Exception as e:
                 await self.session.rollback()
                 self.logger.error(

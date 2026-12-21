@@ -10,6 +10,7 @@ from backend.db.models import GasVolumeCalcTypeCreate, GasVolumeCalcTypeList
 from backend.db.models.gas_volume_calc_type_model import GasVolumeCalcType, GasVolumeCalcTypeUpdate
 from backend.db.models.app_user_model import AppUser
 from backend.db.preload_db.event_types_json import export_event_types, import_event_types
+from backend.services import integrity_messages
 
 
 class GasVolumeCalcTypeRouter:
@@ -70,10 +71,13 @@ class GasVolumeCalcTypeRouter:
         self, gvct: GasVolumeCalcTypeCreate, session: AsyncSession = Depends(get_session)
     ):
         try:
-            gvct = await GasVolumeCalcTypeDao(session=session).create_item(gvct)
+            gvct_db = await GasVolumeCalcTypeDao(session=session).create_item(gvct)
         except DatabaseIntegrityError as e:
-            raise HTTPException(status_code=409, detail=str(e))
-        return gvct
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.calc_type_message(session, e, gvct),
+            )
+        return gvct_db
 
     async def update_gvct(
         self,
@@ -81,9 +85,16 @@ class GasVolumeCalcTypeRouter:
         gvct: GasVolumeCalcTypeUpdate,
         session: AsyncSession = Depends(get_session),
     ):
-        gvct_db = await GasVolumeCalcTypeDao(session=session).update_by_id(
-            gvct_id, gvct
-        )
+        try:
+            gvct_db = await GasVolumeCalcTypeDao(session=session).update_by_id(
+                gvct_id, gvct
+            )
+        except DatabaseIntegrityError as e:
+            raise HTTPException(
+                status_code=409,
+                detail=await integrity_messages.calc_type_message(
+                    session, e, gvct, gvct_id),
+            )
         if not gvct_db:
             raise HTTPException(
                 status_code=404, detail="Type of gas volume calc not found"

@@ -22,6 +22,7 @@ from backend.db.preload_db.preload_device_catalog import (
     CatalogSync, preload as _preload_catalog,
 )
 from backend.db.preload_db.export_device_catalog import export as _export_catalog
+from backend.services import integrity_messages
 
 router = APIRouter(prefix="/device-catalog", tags=["device_catalog"], dependencies=[Depends(get_current_user)])
 
@@ -36,7 +37,7 @@ def _conflict_msg(e: DatabaseIntegrityError) -> str:
         return "Виробник з таким кодом mf_dev вже існує"
     if 'uq_corector_type_mfr_model' in msg:
         return "Модель з такою назвою вже існує для цього виробника"
-    return "Запис з такими даними вже існує"
+    return integrity_messages.message(e)
 
 
 # ─── Manufacturers ────────────────────────────────────────────────────────────

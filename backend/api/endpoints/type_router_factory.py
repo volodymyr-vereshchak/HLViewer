@@ -12,7 +12,6 @@ from typing import Optional, Type
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import create_model
 from sqlalchemy import String, cast, func, or_
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -20,6 +19,7 @@ from backend.api.endpoints.auth_ep import get_current_user
 from backend.db.dao.custom_exceptions import DatabaseIntegrityError
 from backend.db.engine import get_session
 from backend.db.models import GasVolumeCalc, GasVolumeCalcType, Line
+from backend.services import integrity_messages
 
 # Beyond this many archive rows the exact number stops being informative and
 # starts being expensive: the count walks a join over three tables.
@@ -46,14 +46,11 @@ def make_type_router(
     name_col = getattr(model, name_field)
     not_found = f"{model.__name__} not found"
 
-    def conflict(exc: Exception) -> str:
-        """The only integrity error these tables can raise is the unique pair.
-        Said in words, because this is read in the admin panel by someone who
+    def conflict(exc: DatabaseIntegrityError) -> str:
+        """Said in words, because this is read in the admin panel by someone who
         mistyped a code, not in a log by someone debugging Postgres."""
-        text = str(exc)
-        if "constraint" in text:
-            return "Подія з таким кодом для цього типу обчислювача вже існує"
-        return text
+        return integrity_messages.message(
+            exc, duplicate="Подія з таким кодом для цього типу обчислювача вже існує")
 
     # Concrete response model per router (FastAPI needs a real class, not a Generic)
     paged_model = create_model(
@@ -102,11 +99,10 @@ def make_type_router(
     ):
         try:
             entry = await dao_cls(session=session).update_by_id(type_db_id, body)
-        except IntegrityError as e:
+        except DatabaseIntegrityError as e:
             # Moving a row onto a (code, calculator type) pair that already
-            # exists. The DAO does not translate this one — without the catch
-            # the admin panel gets a 500 for an ordinary typo.
-            raise HTTPException(status_code=409, detail=conflict(e.orig))
+            # exists — an ordinary typo.
+            raise HTTPException(status_code=409, detail=conflict(e))
         if not entry:
             raise HTTPException(status_code=404, detail=not_found)
         return entry
@@ -115,8 +111,9 @@ def make_type_router(
     async def delete_type(type_db_id: int, session: AsyncSession = Depends(get_session)):
         try:
             deleted = await dao_cls(session=session).delete_item(type_db_id)
-        except DatabaseIntegrityError as e:
-            raise HTTPException(status_code=409, detail=conflict(e))
+        except DatabaseIntegrityError:
+            raise HTTPException(
+                status_code=409, detail=integrity_messages.STILL_REFERENCED)
         if not deleted:
             raise HTTPException(status_code=404, detail=not_found)
 
