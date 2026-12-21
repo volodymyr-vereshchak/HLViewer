@@ -1,7 +1,9 @@
+from backend.db.dao.custom_exceptions import DatabaseIntegrityError
 from backend.db.dao.gas_volume_calc_dao import GasVolumeCalcDao
 from backend.db.dao.gas_volume_calc_type_dao import GasVolumeCalcTypeDao
 from backend.db.dao.line_dao import LineDao
 from backend.db.engine import async_session_factory
+from backend.db.models.gas_volume_calc_model import GasVolumeCalcUpdate
 from backend.hl_engine.data_classes.cfg_dataclass import (
     HeaderStruct,
     GroupStruct,
@@ -10,6 +12,11 @@ from backend.hl_engine.data_classes.cfg_dataclass import (
     LineStruct,
     GasVolumeCalcStruct,
 )
+from backend.services import integrity_messages
+
+
+class NameRefused(ValueError):
+    """The database refused a name from the file; the message says why."""
 
 
 class ConfigReader:
@@ -142,12 +149,20 @@ class ConfigReader:
 
         for flow in flows:
             type_id = await gas_volume_type_dao.get_by_type_id(flow["type_id"])
-            gas_volume_db = await gas_volume_calc_dao.update_if_exists(
-                lumg_id=lumg_id,
-                address=flow["address"],
-                type_id=type_id,
-                name=flow["name"],
-            )
+            try:
+                gas_volume_db = await gas_volume_calc_dao.update_if_exists(
+                    lumg_id=lumg_id,
+                    address=flow["address"],
+                    type_id=type_id,
+                    name=flow["name"],
+                )
+            except DatabaseIntegrityError as exc:
+                calc = await gas_volume_calc_dao.get(flow["address"], lumg_id)
+                reason = await integrity_messages.calc_message(
+                    session, exc, GasVolumeCalcUpdate(name=flow["name"]),
+                    calc.id if calc else None)
+                raise NameRefused(
+                    f"Обчислювач з адресою {flow['address']}: {reason}") from exc
             if not gas_volume_db:
                 continue
             for line in flow["lines"]:

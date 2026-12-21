@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, List, Optional
 from sqlalchemy import Index, BigInteger, Uuid
 from sqlmodel import Field, Relationship, SQLModel, UniqueConstraint
 
-from .base_model import HlBaseModel
+from .base_model import HlBaseModel, export_uid_field
 
 if TYPE_CHECKING:
     from .lumg_model import Lumg, LumgBase
@@ -188,6 +188,7 @@ class VirtualLine(VirtualLineBase, table=True):
     __tablename__ = "virtual_line"
     __table_args__ = (
         UniqueConstraint("branch_id", "name", name="uq_virtual_line_branch_name"),
+        UniqueConstraint("export_uid", name="uq_virtual_line_export_uid"),
         Index("idx_virtual_line_branch", "branch_id"),
         Index("idx_virtual_line_active", "active"),
         # Created by a migration but never declared here, which is why
@@ -196,6 +197,7 @@ class VirtualLine(VirtualLineBase, table=True):
     )
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
     branch_id: int = Field(
         foreign_key="grmu_branch.id", ondelete="CASCADE", sa_type=BigInteger,
     )

@@ -290,6 +290,7 @@ _ADMIN_PATH_MARKERS = (
     # The branch bundle carries the DPD password in clear text, and a GET would
     # otherwise pass the read-only check.
     "config-export",
+    "config-snapshots",
     "scan-eis",
     # Repository settings and update logs: what runs on this server and how.
     "system-update",

@@ -11,13 +11,14 @@ never let the new corrector's archive overwrite periods that belong to
 the old one.
 """
 
+import uuid
 from datetime import date, datetime
 from typing import List, Optional
 
 from sqlalchemy import BigInteger, Column, ForeignKey, Index, UniqueConstraint, text
 from sqlmodel import Field, Relationship, SQLModel
 
-from .base_model import HlBaseModel
+from .base_model import HlBaseModel, export_uid_field
 
 
 # ─── DpdLine ──────────────────────────────────────────────────────────────────
@@ -40,6 +41,7 @@ class DpdLine(DpdLineBase, table=True):
     __tablename__ = "dpd_line"
     __table_args__ = (
         UniqueConstraint("branch_id", "name", name="uq_dpd_line_branch_name"),
+        UniqueConstraint("export_uid", name="uq_dpd_line_export_uid"),
         Index("ix_dpd_line_branch", "branch_id"),
         # Created by a migration but never declared here, which is why
         # `alembic check` kept proposing to drop it.
@@ -47,6 +49,7 @@ class DpdLine(DpdLineBase, table=True):
     )
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
     branch_id: int = Field(
         foreign_key="grmu_branch.id", ondelete="CASCADE", sa_type=BigInteger,
     )

@@ -1,9 +1,10 @@
+import uuid
 from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import Index, BigInteger
 from sqlmodel import Field, Relationship, SQLModel, UniqueConstraint
 
-from .base_model import HlBaseModel
+from .base_model import HlBaseModel, export_uid_field
 
 if TYPE_CHECKING:
     from .gas_volume_calc_model import GasVolumeCalc
@@ -19,10 +20,12 @@ class Lumg(LumgBase, table=True):
     __table_args__ = (
         # Unique per branch (was global unique before)
         UniqueConstraint("branch_id", "name", name="uq_lumg_grmu_branch_name"),
+        UniqueConstraint("export_uid", name="uq_lumg_export_uid"),
         Index("idx_lumg_branch", "branch_id"),
     )
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
     # NOT NULL in the database since the branch rollout, and every ЛУМГ does
     # belong to one. The model kept saying Optional, so autogenerate proposed
     # loosening the column on every run.

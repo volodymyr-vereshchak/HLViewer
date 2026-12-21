@@ -14,11 +14,14 @@ through its assignment windows. Moving a corrector or correcting an install
 date therefore needs no re-poll — only a different slice.
 """
 
+import uuid
 from datetime import datetime
 from typing import List, Optional
 
 from sqlalchemy import BigInteger, Column, ForeignKey, Index
 from sqlmodel import Field, Relationship, SQLModel, UniqueConstraint
+
+from .base_model import export_uid_field
 
 
 # ─── Corrector registry ───────────────────────────────────────────────────────
@@ -81,9 +84,11 @@ class Enterprise(EnterpriseBase, table=True):
         # Created by a migration but never declared here, which is why
         # `alembic check` kept proposing to drop it.
         Index("ix_enterprise_dpd_line", "dpd_line_id"),
+        UniqueConstraint("export_uid", name="uq_enterprise_export_uid"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
 
     devices: List["EnterpriseDevice"] = Relationship(
         back_populates="enterprise", cascade_delete=True

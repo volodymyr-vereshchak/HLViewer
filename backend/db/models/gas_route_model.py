@@ -17,12 +17,13 @@ DPD lines are not members: they have no `edit_archive`, so there is no ФХП
 history to read for them.
 """
 
+import uuid
 from typing import List, Optional
 
 from sqlalchemy import BigInteger, Index
 from sqlmodel import Field, Relationship, SQLModel, UniqueConstraint
 
-from .base_model import HlBaseModel
+from .base_model import HlBaseModel, export_uid_field
 
 
 class GasRouteBase(HlBaseModel):
@@ -38,11 +39,13 @@ class GasRoute(GasRouteBase, table=True):
     __tablename__ = "gas_route"
     __table_args__ = (
         UniqueConstraint("branch_id", "number", name="uq_gas_route_branch_number"),
+        UniqueConstraint("export_uid", name="uq_gas_route_export_uid"),
         Index("idx_gas_route_branch", "branch_id"),
         Index("idx_gas_route_active", "active"),
     )
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
     branch_id: int = Field(
         foreign_key="grmu_branch.id", ondelete="CASCADE", sa_type=BigInteger,
     )

@@ -69,13 +69,16 @@ class BasicDao:
             data_keys = list(all_records[0].keys())
             data_col_names = [field_to_col.get(k, k) for k in data_keys]
 
-            # Columns NOT in data records but required (created_at, updated_at with Python defaults)
+            # Columns NOT in data records but required (created_at, updated_at with Python defaults).
+            # One with a server default is left out of the INSERT and filled by the
+            # database: NOW() is not a uuid.
             auto_now_cols = [
                 col.name for col in self.model.__table__.columns
                 if col.key not in data_keys
                 and not col.nullable
                 and col.name not in ("id",)
                 and col.default is not None
+                and col.server_default is None
             ]
 
             main_table = self.model.__tablename__

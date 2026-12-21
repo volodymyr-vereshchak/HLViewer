@@ -8,6 +8,7 @@ from sqlmodel import select
 
 from backend.db.engine import async_session_factory
 from backend.db.models import GasVolumeCalc, GasVolumeCalcType, Line
+from backend.db.models.grmu_branch_model import BranchConfigMapping, BranchDataPath
 from backend.hl_engine.config_reader import ConfigReader
 
 
@@ -113,6 +114,26 @@ class TestUpdateDbWithMapping:
         assert calc.type_id == calc_type.id
         assert line.name == "Line-A"  # l1 → name from ask.cfg
         assert line.meter is True
+
+    async def test_a_taken_name_is_a_409(self, admin_client, seed_topology, tmp_path):
+        """Another calculator of the ЛУМГ has the name the file gives this one."""
+        async with async_session_factory() as session:
+            other = GasVolumeCalc(address=13, name="GRS-1", c_time=7, lumg_id=seed_topology["lumg"])
+            session.add(other)
+            path = _write_cfg(tmp_path, _cfg_bytes(_gis_block("TESTGIS")))
+            session.add(BranchDataPath(branch_id=seed_topology["branch"], path=path, active=True))
+            session.add(BranchConfigMapping(branch_id=seed_topology["branch"], gis_name="TESTGIS",
+                                            lumg_id=seed_topology["lumg"]))
+            await session.commit()
+            other_id = other.id
+        resp = await admin_client.post(f"/grmu_branch/{seed_topology['branch']}/update-names")
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        for part in ("адресою 12", "«TESTLUMG»", "«GRS-1» вже існує", f"id {other_id}"):
+            assert part in detail
+        assert "duplicate key" not in detail
+        async with async_session_factory() as session:
+            assert (await session.get(GasVolumeCalc, seed_topology["calc"])).name == "a12"
 
     async def test_unmapped_gis_skipped(self, seed_topology, tmp_path):
         cfg = _write_cfg(tmp_path, _cfg_bytes(_gis_block("UNKNOWNGIS")))

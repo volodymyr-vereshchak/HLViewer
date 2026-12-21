@@ -1,8 +1,9 @@
+import uuid
 from typing import TYPE_CHECKING
 from sqlmodel import Field, UniqueConstraint, Relationship
 from sqlalchemy import Index, BigInteger
 
-from .base_model import HlBaseModel
+from .base_model import HlBaseModel, export_uid_field
 
 if TYPE_CHECKING:
     from .gas_volume_calc_model import GasVolumeCalc
@@ -31,12 +32,14 @@ class Line(LineBase, table=True):
     __tablename__ = "gas_volume_line"
     __table_args__ = (
         UniqueConstraint(*LINE_CONSTRAINT, name="line_gas_volume_line_constraint"),
+        UniqueConstraint("export_uid", name="uq_gas_volume_line_export_uid"),
         Index("idx_line_include_in_report", "include_in_report"),
         Index("idx_line_include_in_trends", "include_in_trends"),
         Index("idx_line_is_high_pressure", "is_high_pressure"),
     )
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
     gas_volume_calc_id: int | None = Field(
         default=None, foreign_key="gas_volume_calc.id", ondelete="CASCADE",
         sa_type=BigInteger,

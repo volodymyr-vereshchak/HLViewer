@@ -1,9 +1,10 @@
+import uuid
 from typing import TYPE_CHECKING
 
 from sqlalchemy import BigInteger
 from sqlmodel import Field, Relationship, UniqueConstraint
 
-from .base_model import HlBaseModel
+from .base_model import HlBaseModel, export_uid_field
 
 if TYPE_CHECKING:
     from .lumg_model import Lumg
@@ -26,10 +27,11 @@ class GasVolumeCalc(GasVolumeCalcBase, table=True):
         UniqueConstraint(*GAS_VOLUME_CALC_CONSTRAINT, name="lumg_adress_constraint"),
         # Per-lumg name uniqueness (replaces global unique on name)
         UniqueConstraint("lumg_id", "name", name="uq_gvc_lumg_name"),
-        # Indexes
+        UniqueConstraint("export_uid", name="uq_gas_volume_calc_export_uid"),
     )
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
+    export_uid: uuid.UUID = export_uid_field()
     lumg_id: int | None = Field(
         default=None, foreign_key="lumg.id", ondelete="CASCADE", sa_type=BigInteger,
     )

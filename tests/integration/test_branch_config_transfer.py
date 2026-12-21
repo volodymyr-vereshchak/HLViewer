@@ -13,7 +13,9 @@ import uuid
 from datetime import datetime
 
 import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
+from sqlalchemy import update
 
 from backend.db.engine import async_session_factory
 from backend.db.models.device_catalog_model import CorectorType, Manufacturer
@@ -112,12 +114,33 @@ async def _lumg_id(branch_id: int, name: str) -> int:
         return row.id
 
 
+def _own_correctors(bundle: dict) -> dict:
+    """Other instruments at the same points. On one server the copy cannot have
+    the same ones: a corrector stands at one point at a time."""
+    copy = json.loads(json.dumps(bundle))
+    targets = [card["target"] for card in copy.get("poll_devices", [])
+               if card["target"]["kind"] != "dpd"]
+    for owner in copy["enterprises"] + targets:
+        for dev in owner.get("devices", [owner]):
+            dev["ser_num"] += 50000
+    return copy
+
+
 def _retarget(bundle: dict, name: str = TARGET_NAME) -> dict:
     """Same configuration, new branch identity — the cross-server situation."""
-    copy = json.loads(json.dumps(bundle))
+    copy = _own_correctors(bundle)
     copy["branch"]["uid"] = str(uuid.uuid4())
     copy["branch"]["name"] = name
     return copy
+
+
+def _without_uids(value):
+    """The document without the row identities. The catalogue keeps its own: it
+    is shared by both branches."""
+    if isinstance(value, dict):
+        return {k: v if k == "catalog" else _without_uids(v) for k, v in value.items()
+                if k not in ("uid", "lumg_uid")}
+    return [_without_uids(v) for v in value] if isinstance(value, list) else value
 
 
 async def _branch_id(name: str) -> int:
@@ -272,18 +295,18 @@ class TestRoundTrip:
         copy_id = await _branch_id(TARGET_NAME)
         copied = await _export(admin_client, copy_id)
 
-        # Only the identity and the timestamp may differ — plus the data paths,
+        # Only the identities and the timestamp may differ (both branches live
+        # in this one database, and a uid belongs to one row) — plus the data paths,
         # which an import deliberately parks as inactive, and the ЄІС-codes,
         # which are unique across the whole database and are therefore still
         # held by the source branch (TestEisCollision covers that on its own).
         for doc in (source, copied):
             doc.pop("exported_at")
-            doc["branch"].pop("uid")
             doc["branch"].pop("name")
         source["branch"]["data_path"]["active"] = False
         source["lumgs"][0]["data_path"]["active"] = False
         source["lumgs"][0]["eis_codes"] = []
-        assert copied == source
+        assert _without_uids(copied) == _without_uids(_own_correctors(source))
 
     async def test_line_flags_and_units_survive(self, admin_client, rich_branch):
         bundle = _retarget(await _export(admin_client, rich_branch["branch"]))
@@ -328,7 +351,16 @@ class TestRoundTrip:
     async def test_correctors_are_reused_not_duplicated(self, admin_client, rich_branch):
         """A corrector is a shared pool row: the same instrument on two branches
         must stay one `dpd_device`, or its DPD archive would split in half."""
-        bundle = _retarget(await _export(admin_client, rich_branch["branch"]))
+        source = await _export(admin_client, rich_branch["branch"])
+        bundle = _retarget(source)
+        bundle["enterprises"] = json.loads(json.dumps(source["enterprises"]))
+        moved = datetime(2026, 1, 1)
+        async with async_session_factory() as session:
+            await session.execute(update(EnterpriseDevice).where(
+                EnterpriseDevice.removed_at.is_(None)).values(removed_at=moved))
+            await session.commit()
+        bundle["enterprises"][0]["devices"] = [
+            {**bundle["enterprises"][0]["devices"][1], "installed_from": moved.isoformat()}]
         before = (await _row_counts())["dpd_device"]
         await _import(admin_client, bundle, dry_run=False)
         assert (await _row_counts())["dpd_device"] == before
@@ -349,7 +381,7 @@ class TestTheSameNameForSeveralPoints:
     @staticmethod
     def _twins(bundle: dict) -> dict:
         first = bundle["enterprises"][0]
-        twin = json.loads(json.dumps(first))
+        twin = {**json.loads(json.dumps(first)), "uid": str(uuid.uuid4())}
         for dev in twin["devices"]:
             dev["ch_num"] = 1                  # same corrector, the other channel
         bundle["enterprises"].append(twin)
@@ -628,7 +660,8 @@ class TestRefusals:
         bundle = _retarget(await _export(admin_client, rich_branch["branch"]))
         bundle["lumgs"][0]["calcs"][0]["type_id"] = 999
         report = await _import(admin_client, bundle)
-        assert any("FLOWTYPE.json" in e for e in report["errors"])
+        assert any("FLOWTYPE.json" in e and "«Типи обчислювачів»" in e
+                   for e in report["errors"])
 
     async def test_errors_block_every_write(self, admin_client, rich_branch):
         bundle = _retarget(await _export(admin_client, rich_branch["branch"]))
@@ -746,42 +779,32 @@ class TestChoosingTheTarget:
 
 
 class TestLumgMapping:
-    async def test_renamed_lumg_without_mapping_duplicates_the_tree(
-        self, admin_client, rich_branch
-    ):
-        """The failure the warning is there to prevent."""
+    async def test_unlike_lumg_is_new_unless_mapped(self, admin_client, rich_branch):
+        """A renamed ЛУМГ is recognised by itself (test_config_transfer.py). One
+        with nothing in common is new, with a warning, unless it is mapped."""
         bundle = _retarget(await _export(admin_client, rich_branch["branch"]))
         await _import(admin_client, bundle, dry_run=False)
         copy_id = await _branch_id(TARGET_NAME)
 
-        bundle["lumgs"][0]["name"] = "ЛУМГ-Перейменований"
-        for section in ("dpd_lines", "virtual_lines"):
-            for item in bundle[section]:
-                item["lumg"] = "ЛУМГ-Перейменований"
-        for section in ("virtual_lines", "gas_routes", "enterprises"):
-            for item in bundle[section]:
-                members = item.get("members") or ([item] if "ref" in item else [])
-                for m in members:
-                    if m.get("ref") and m["ref"].get("kind") == "physical":
-                        m["ref"]["lumg"] = "ЛУМГ-Перейменований"
+        other = {**bundle, "lumgs": [
+            {"name": "ЛУМГ-Інший", "data_path": None, "eis_codes": [], "calcs": []}]}
+        for section in ("dpd_lines", "virtual_lines", "gas_routes", "enterprises",
+                        "device_mappings"):
+            other[section] = []
 
-        report = await _import(admin_client, bundle, dry_run=True)
-        assert report["new_lumgs"] == ["ЛУМГ-Перейменований"]
+        report = await _import(admin_client, other, dry_run=True)
+        assert report["new_lumgs"] == ["ЛУМГ-Інший"]
         assert [u["name"] for u in report["unmatched_lumgs"]] == ["ЛУМГ-1"]
         assert any("подвоїться" in w for w in report["warnings"])
-        assert report["created"]["gas_volume_line"] == 2
+        assert report["created"]["lumg"] == 1
 
-        # And with the mapping the same file renames instead of duplicating.
         mapped = await _import(
-            admin_client,
-            bundle,
-            dry_run=False,
-            lumg_map={"ЛУМГ-Перейменований": await _lumg_id(copy_id, "ЛУМГ-1")},
+            admin_client, other, dry_run=False,
+            lumg_map={"ЛУМГ-Інший": await _lumg_id(copy_id, "ЛУМГ-1")},
         )
         assert mapped["errors"] == []
         assert "lumg" not in mapped["created"]
-        assert "gas_volume_line" not in mapped["created"]
-        assert await _lumg_names(copy_id) == ["ЛУМГ-Перейменований"]
+        assert await _lumg_names(copy_id) == ["ЛУМГ-Інший"]
 
     async def test_mapping_to_a_foreign_lumg_is_refused(self, admin_client, rich_branch):
         bundle = _retarget(await _export(admin_client, rich_branch["branch"]))
@@ -817,6 +840,31 @@ class TestLumgMapping:
         # Nothing to confuse it with on a branch that does not exist yet.
         assert report["unmatched_lumgs"] == []
         assert not any("подвоїться" in w for w in report["warnings"])
+
+
+async def test_the_export_is_sent_in_one_piece(admin_client, rich_branch):
+    """Headers and content as they were, and no chunk per line."""
+    app, sent = admin_client._transport.app, []
+
+    async def watched(scope, receive, send):
+        async def note(message):
+            sent.append(message)
+            await send(message)
+        await app(scope, receive, note)
+
+    async with AsyncClient(transport=ASGITransport(app=watched), base_url="http://testserver",
+                           cookies=admin_client.cookies,
+                           headers={"accept-encoding": "identity"}) as c:
+        resp = await c.get(f"/grmu_branch/{rich_branch['branch']}/config-export")
+    assert resp.status_code == 200
+    assert len([m for m in sent if m["type"] == "http.response.body" and m.get("body")]) == 1
+    assert resp.headers["content-type"] == "application/json"
+    said = resp.headers["content-disposition"]
+    assert said.startswith(f'attachment; filename="branch_{rich_branch["branch"]}_')
+    assert "filename*=UTF-8''branch_" in said and said.endswith(".json")
+    text = resp.content.decode("utf-8")
+    assert text == json.dumps(json.loads(text), ensure_ascii=False, indent=2) + "\n"
+    assert SOURCE_NAME in text
 
 
 class TestPermissions:

@@ -5,23 +5,24 @@ Provides CRUD for branches and read access to per-branch device mappings.
 """
 
 import asyncio
-import io
 import json
+import math
 import logging
 from dataclasses import asdict
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import quote
 
 from fastapi import (
-    APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status,
+    APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile, status,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from backend.db.dao.config_transfer_dao import ConfigTransferDao
 from backend.db.engine import get_session
 from backend.db.models.grmu_branch_model import (
     GrmuBranch,
@@ -40,8 +41,9 @@ from backend.db.models.grmu_branch_model import (
 )
 from backend.api.endpoints.auth_ep import get_branch_filter, require_admin
 from backend.db.models.app_user_model import AppUser, AppUserBranchAccess
+from backend.db.models.config_transfer_model import BranchConfigSnapshotInfo
 from backend.db.models.lumg_model import Lumg
-from backend.hl_engine.config_reader import ConfigReader
+from backend.hl_engine.config_reader import ConfigReader, NameRefused
 from backend.utils.path_utils import resolve_stored_path
 from backend.services import branch_config_transfer
 from backend.services.grmu_branch_mappings import get_all_mappings
@@ -418,6 +420,10 @@ async def update_branch_names(branch_id: int, session: AsyncSession = Depends(ge
             return {"message": f"Names updated for branch {branch_id}", "last_updated": datetime.now().isoformat()}
         except FileNotFoundError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        except NameRefused as e:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{e} Назви, що йшли у файлі раніше, вже оновлено, решту — ні.")
         except Exception as e:
             logger.error(f"Error updating names for branch {branch_id}: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
@@ -495,18 +501,18 @@ async def delete_dpd_credential(branch_id: int, session: AsyncSession = Depends(
 @router.get(
     "/{branch_id}/config-export",
     summary="Download this branch's configuration as a JSON bundle",
-    response_class=StreamingResponse,
+    response_class=Response,
 )
 async def export_branch_config(
     branch_id: int,
     include_secrets: bool = Query(
         default=True,
-        description="Put the DPD password into the file (it is stored in clear text)",
+        description="Put the DPD and device passwords into the file, in clear text",
     ),
     admin: AppUser = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ):
-    """The file carries the DPD password, so this GET must stay admin-only.
+    """The file carries passwords, so this GET must stay admin-only.
 
     `auth_guard` only demands admin for write methods and for paths listed in
     `_ADMIN_PATH_MARKERS`; "config-export" is in that list, and `require_admin`
@@ -531,11 +537,166 @@ async def export_branch_config(
         f'attachment; filename="branch_{branch_id}_{stamp}.json"; '
         f"filename*=UTF-8''{quote(pretty)}"
     )
-    return StreamingResponse(
-        io.BytesIO(body.encode("utf-8")),
+    # In one piece: a StreamingResponse over BytesIO sends it line by line.
+    return Response(
+        body.encode("utf-8"),
         media_type="application/json",
         headers={"Content-Disposition": disposition},
     )
+
+
+def _strict_json(raw: str):
+    """json.loads that knows only what JSON has: no NaN and no infinity, which
+    could be neither stored nor sent back. ValueError or RecursionError."""
+    def finite(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"недопустиме число {value[:20]}")
+        return number
+
+    return json.loads(raw, parse_float=finite, parse_constant=finite)
+
+
+def _json_form(raw: Optional[str], what: str) -> Optional[dict]:
+    """A form field that holds a JSON object."""
+    if not raw:
+        return None
+    try:
+        value = _strict_json(raw)
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=400, detail=f"Некоректне {what}: {exc}")
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=400, detail=f"Некоректне {what}: очікується об'єкт")
+    return value
+
+
+def _checked_decisions(decisions: Optional[dict]) -> Optional[dict]:
+    """{conflict key: {"use": id}, {"create": true} or {"confirm": true}}."""
+    for key, value in (decisions or {}).items():
+        use = value.get("use") if isinstance(value, dict) else None
+        answers = [value.get(k) is True for k in ("create", "confirm")] if isinstance(
+            value, dict) else []
+        answers.append(isinstance(use, int) and not isinstance(use, bool))
+        if sum(answers) != 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Некоректне рішення для «{key}»: очікується use, create або confirm")
+    return decisions
+
+
+#: How long a transfer may work, its waits included. nginx gives up at 120 s,
+#: and then nobody would learn the outcome.
+_TRANSFER_LIMIT_SECONDS = 75
+
+
+class TransferRefused(HTTPException):
+    """An answer the screen tells from others by `code`, not by its words."""
+
+    def __init__(self, status_code: int, code: str, detail: str):
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
+
+
+def _database_busy() -> TransferRefused:
+    return TransferRefused(
+        status.HTTP_409_CONFLICT, "db_busy",
+        "Базу зараз зайнято завантаженням архівів, нічого не змінено. "
+        "Спробуйте за хвилину.")
+
+
+def _transfer_refusal(exc: Exception, committing: bool) -> HTTPException:
+    """What to answer when the database, or the way to it, failed."""
+    cause = getattr(exc, "orig", None)
+    cause = getattr(cause, "__cause__", None) or cause or exc
+    state = getattr(cause, "sqlstate", None) or ""
+    # Neither the message nor the traceback: both quote the values of the row,
+    # device passwords included.
+    logger.error(
+        "Branch config transfer failed%s: %s, sqlstate %s, constraint %s",
+        " in commit" if committing else "", type(cause).__name__, state or None,
+        getattr(cause, "constraint_name", None),
+    )
+    if state in ("40P01", "55P03"):          # a deadlock, or the wait was too long
+        return _database_busy()
+    # An answer of the server itself is a definite no. The classes 08 and 57,
+    # or no answer at all, mean that the connection is gone.
+    refused = bool(state) and state[:2] not in ("08", "57")
+    if committing and not refused:
+        return TransferRefused(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "result_unknown",
+            "Зв'язок із базою втрачено під час збереження, результат невідомий. "
+            "Перевірте список збережених станів філії: якщо там з'явився новий, зміни "
+            "збережено. Для нової філії — чи є вона у списку філій.")
+    if not refused and (
+        state or isinstance(cause, OSError) or getattr(exc, "connection_invalidated", False)
+    ):
+        return TransferRefused(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "connection_lost",
+            "Зв'язок із базою втрачено, нічого не змінено.")
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"База відхилила імпорт: {type(exc).__name__}",
+    )
+
+
+async def _run_transfer(session: AsyncSession, dry_run: bool, work):
+    """The report, or a refusal with a `code` beside its `detail`."""
+    try:
+        return await _transfer(session, dry_run, work)
+    except TransferRefused as exc:
+        return JSONResponse(
+            status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code})
+
+
+async def _transfer(session: AsyncSession, dry_run: bool, work) -> dict:
+    """Await an import and keep it, or roll a preview or a refusal back."""
+    async def roll_back() -> None:
+        try:
+            await session.rollback()
+        except (SQLAlchemyError, OSError):
+            pass                            # no connection, so nothing to undo
+
+    limit = asyncio.timeout(_TRANSFER_LIMIT_SECONDS)
+    try:
+        async with limit:
+            report = await work
+    except branch_config_transfer.ImportBusy:
+        await roll_back()
+        raise TransferRefused(
+            status.HTTP_409_CONFLICT, "import_running",
+            "Інший імпорт конфігурації ще виконується. Спробуйте за хвилину.")
+    except branch_config_transfer.RowsBusy:
+        await roll_back()
+        raise _database_busy()
+    except branch_config_transfer.PreviewOutdated:
+        await roll_back()
+        raise TransferRefused(
+            status.HTTP_409_CONFLICT, "preview_outdated",
+            "Після перегляду дані на сервері змінилися, тому цей запит нічого не змінив. "
+            "Якщо ви вже надсилали ці зміни, вони могли зберегтися: перевірте збережені стани "
+            "філії (для нової філії — список філій). Якщо їх там немає, зробіть перегляд ще раз.")
+    except branch_config_transfer.MalformedBundle as exc:
+        await roll_back()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except (SQLAlchemyError, OSError) as exc:       # TimeoutError is an OSError
+        await roll_back()
+        if limit.expired():
+            logger.error("Branch config transfer stopped after %s s", _TRANSFER_LIMIT_SECONDS)
+            raise TransferRefused(
+                status.HTTP_409_CONFLICT, "db_busy",
+                "Обробка тривала надто довго, тому її зупинено, нічого не змінено. Спробуйте "
+                "ще раз за кілька хвилин, коли сервер буде менш завантажений.") from None
+        raise _transfer_refusal(exc, committing=False) from None
+    applied = report.ok and not dry_run
+    if applied:
+        try:
+            await session.commit()
+        except (SQLAlchemyError, OSError) as exc:
+            await roll_back()
+            raise _transfer_refusal(exc, committing=True) from None
+    else:
+        await roll_back()
+    return {**asdict(report), "applied": applied}
 
 
 @router.post(
@@ -547,6 +708,10 @@ async def import_branch_config(
     dry_run: bool = Query(
         default=True, description="Report what would change without keeping it"
     ),
+    mode: Literal["update", "restore"] = Query(
+        default="update",
+        description="restore also makes histories and members exactly as in the file",
+    ),
     target_branch_id: Optional[int] = Query(
         default=None, description="Branch the bundle updates; omit to match by the file"
     ),
@@ -557,6 +722,15 @@ async def import_branch_config(
         default=None,
         description='JSON {"ЛУМГ у файлі": <id наявного ЛУМГ>} — renames, not duplicates',
     ),
+    decisions: Optional[str] = Form(
+        default=None,
+        description='JSON {"<conflict key>": {"use": <id>}, {"create": true} or '
+                    '{"confirm": true}}',
+    ),
+    fingerprint: Optional[str] = Form(
+        default=None,
+        description="From the preview: refuse with 409 if the outcome would differ now",
+    ),
     admin: AppUser = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ):
@@ -566,54 +740,71 @@ async def import_branch_config(
     exact and lets a constraint the file would violate surface before anyone
     presses «Застосувати» rather than after.
 
-    `target_branch_id` / `create_new` / `lumg_map` carry the one decision the
-    file cannot make for itself: which rows here this configuration IS. Without
-    them the bundle matches itself by transfer id and then by name, which is
-    right for a repeat transfer and wrong the first time it arrives under a name
-    that has changed on one of the two sides.
+    `target_branch_id` / `create_new` / `lumg_map` / `decisions` carry what the
+    file cannot decide for itself: which rows here this configuration IS.
     """
     content = await file.read()
     try:
-        bundle = json.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        bundle = _strict_json(content.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Файл не читається як JSON: {exc}",
         )
-
     try:
-        mapping = json.loads(lumg_map) if lumg_map else None
-        if mapping is not None and not isinstance(mapping, dict):
-            raise ValueError("expected an object")
-    except (json.JSONDecodeError, ValueError) as exc:
+        mapping = {
+            name: int(lumg_id)
+            for name, lumg_id in (_json_form(lumg_map, "зіставлення ЛУМГ") or {}).items()}
+    except (TypeError, ValueError):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Некоректне зіставлення ЛУМГ: {exc}",
-        )
+            status_code=400, detail="Некоректне зіставлення ЛУМГ: очікуються id")
+    chosen = _checked_decisions(_json_form(decisions, "рішення щодо конфліктів"))
+    return await _run_transfer(session, dry_run, branch_config_transfer.import_branch(
+        session, bundle, dry_run=dry_run, mode=mode,
+        target_branch_id=target_branch_id, create_new=create_new,
+        lumg_map=mapping, decisions=chosen, user=admin.username, fingerprint=fingerprint,
+    ))
 
+
+@router.get(
+    "/{branch_id}/config-snapshots",
+    response_model=List[BranchConfigSnapshotInfo],
+    summary="States of the branch's configuration that can be returned to",
+)
+async def list_config_snapshots(
+    branch_id: int,
+    admin: AppUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    """Newest first, one taken before every import."""
+    return await ConfigTransferDao(session).snapshots(branch_id)
+
+
+@router.post(
+    "/{branch_id}/config-snapshots/{snapshot_id}/apply",
+    summary="Return the branch's configuration to a snapshot, or preview that",
+)
+async def apply_config_snapshot(
+    branch_id: int,
+    snapshot_id: int,
+    dry_run: bool = Query(
+        default=True, description="Report what would change without keeping it"
+    ),
+    decisions: Optional[dict] = Body(default=None, embed=True),
+    fingerprint: Optional[str] = Body(default=None, embed=True),
+    admin: AppUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    """The same report as an import gives. Undoable itself: the present state
+    is snapshotted first."""
     try:
-        report = await branch_config_transfer.import_branch(
-            session,
-            bundle,
-            dry_run=dry_run,
-            target_branch_id=target_branch_id,
-            create_new=create_new,
-            lumg_map=mapping,
-        )
-    except SQLAlchemyError as exc:
-        await session.rollback()
-        logger.error("Branch config import failed: %s", exc, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"База відхилила імпорт: {exc.__class__.__name__}",
-        )
-
-    applied = report.ok and not dry_run
-    if applied:
-        await session.commit()
-    else:
-        await session.rollback()
-    return {**asdict(report), "applied": applied}
+        return await _run_transfer(session, dry_run, branch_config_transfer.apply_snapshot(
+            session, branch_id, snapshot_id, dry_run=dry_run,
+            decisions=_checked_decisions(decisions), user=admin.username,
+            fingerprint=fingerprint,
+        ))
+    except branch_config_transfer.SnapshotNotFound:
+        raise HTTPException(status_code=404, detail="Збережений стан не знайдено")
 
 
 grmu_branch_router = router
