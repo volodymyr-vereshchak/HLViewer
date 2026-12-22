@@ -8,6 +8,7 @@ import asyncio
 import json
 import math
 import logging
+import re
 from dataclasses import asdict
 from datetime import datetime
 from typing import List, Literal, Optional
@@ -545,9 +546,42 @@ async def export_branch_config(
     )
 
 
+#: How deep the JSON of a transfer may nest. An export is 7 levels deep
+#: (branch → lumgs → calcs → lines), the form fields 2.
+MAX_JSON_DEPTH = 64
+# A string with its escapes, so that a bracket or an escaped quote inside it
+# is passed over. The "unrolled" form: runs of plain characters are taken at
+# once, and nothing can be matched two ways, so there is no backtracking.
+# The closing quote is optional: required, an unterminated string failed the
+# match and the search started again at every escaped quote inside it —
+# quadratic, an hour for a megabyte. Unterminated, it now takes the rest of
+# the text, which hides only brackets the parser never gets to: it fails on
+# that same string first.
+_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?', re.DOTALL)
+_JSON_BRACKET = re.compile(r"[\[\]{}]")
+
+
+def _check_nesting(raw: str) -> None:
+    """ValueError when [ and { outside strings nest deeper than
+    MAX_JSON_DEPTH. Done on the text, before parsing and without recursion:
+    whether json.loads gives up on depth by itself depends on the
+    interpreter — 3.12 on Linux parses 5000 levels."""
+    depth = 0
+    for match in _JSON_BRACKET.finditer(_JSON_STRING.sub("", raw)):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("надто глибока вкладеність")
+        else:
+            depth -= 1
+
+
 def _strict_json(raw: str):
     """json.loads that knows only what JSON has: no NaN and no infinity, which
-    could be neither stored nor sent back. ValueError or RecursionError."""
+    could be neither stored nor sent back, and no nesting deeper than
+    MAX_JSON_DEPTH. ValueError, or RecursionError as a second guard."""
+    _check_nesting(raw)
+
     def finite(value: str) -> float:
         number = float(value)
         if not math.isfinite(number):
@@ -745,7 +779,9 @@ async def import_branch_config(
     """
     content = await file.read()
     try:
-        bundle = _strict_json(content.decode("utf-8"))
+        # In a thread: tens of megabytes keep the check and the parser busy for
+        # seconds, and the event loop serves every other request of this worker.
+        bundle = await asyncio.to_thread(lambda: _strict_json(content.decode("utf-8")))
     except (ValueError, RecursionError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

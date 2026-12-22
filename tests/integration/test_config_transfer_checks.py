@@ -257,6 +257,117 @@ async def test_not_json(admin_client, content):
     assert resp.status_code == 400, resp.text
 
 
+@pytest.fixture
+def lenient_json(mocker):
+    """json.loads as on an interpreter that never gives up on depth (3.12 on
+    Linux parses 5000 levels): it always parses, so only the explicit limit
+    can refuse. `answer` is what it parses every text into."""
+    from types import SimpleNamespace
+
+    from backend.api.endpoints import grmu_branch_ep
+
+    said = {"answer": {}}
+    # The endpoint module's own reference only: login reads JSON too.
+    mocker.patch.object(grmu_branch_ep, "json", SimpleNamespace(
+        loads=lambda raw, **_: said["answer"], dumps=json.dumps))
+    return said
+
+
+def _deep(kind: str, levels: int) -> str:
+    opening, closing = ("[", "]") if kind == "list" else ('{"a":', "}")
+    return opening * levels + "1" + closing * levels
+
+
+@pytest.mark.parametrize("kind", ["list", "object"])
+def test_nesting_up_to_the_limit(lenient_json, kind):
+    from backend.api.endpoints.grmu_branch_ep import MAX_JSON_DEPTH, _strict_json
+
+    assert MAX_JSON_DEPTH == 64
+    _strict_json(_deep(kind, 64))
+    with pytest.raises(ValueError, match="надто глибока вкладеність"):
+        _strict_json(_deep(kind, 65))
+
+
+@pytest.mark.parametrize("text", [
+    '["' + "[" * 100 + '"]',                      # brackets inside a string
+    '{"a": "' + "{" * 100 + '"}',
+    r'["\"' + "[" * 100 + '"]',                  # an escaped quote does not end it
+    r'["\\\"' + "{[" * 100 + '"]',               # nor one after an escaped backslash
+])
+def test_strings_are_not_counted(lenient_json, text):
+    from backend.api.endpoints.grmu_branch_ep import _strict_json
+
+    _strict_json(text)
+
+
+def test_an_escaped_backslash_ends_the_string(lenient_json):
+    r"""'\\' is a backslash, so the quote after it closes the string."""
+    from backend.api.endpoints.grmu_branch_ep import _strict_json
+
+    with pytest.raises(ValueError, match="надто глибока"):
+        _strict_json(r'["\\", ' + _deep("list", 64) + "]")
+
+
+@pytest.mark.parametrize("text", [
+    '["' + r"\"" * 200_000,                       # unterminated, every quote escaped
+    '["' + r"\\\"" * 100_000 + "[" * 100,
+    '"' * 200_001,                                # a run of empty strings, the last open
+], ids=["escaped quotes", "escaped backslash and quote", "empty strings"])
+def test_an_unterminated_string_takes_no_time(text):
+    """It used to take time quadratic in its length: 3.7 s at 32 KB, about an
+    hour at a megabyte, with the worker's event loop standing still."""
+    from backend.api.endpoints.grmu_branch_ep import _check_nesting
+
+    started = time.perf_counter()
+    _check_nesting(text)
+    assert time.perf_counter() - started < 1
+
+
+async def test_an_unterminated_string_is_a_quick_400(admin_client):
+    started = time.perf_counter()
+    resp = await admin_client.post("/grmu_branch/config-import", files={
+        "file": ("b.json", ('["' + r"\"" * 200_000).encode(), "application/json")})
+    assert resp.status_code == 400 and "не читається як JSON" in resp.json()["detail"]
+    assert time.perf_counter() - started < 3
+
+
+async def test_the_file_is_parsed_off_the_event_loop(admin_client, mocker):
+    from backend.api.endpoints import grmu_branch_ep
+
+    real = asyncio.to_thread
+    calls = []
+
+    async def to_thread(func, *args, **kwargs):
+        calls.append(func)
+        return await real(func, *args, **kwargs)
+
+    mocker.patch.object(grmu_branch_ep.asyncio, "to_thread", to_thread)
+    for content in (b"[" * 100, b"\xff\xfe"):           # too deep, and not UTF-8
+        resp = await admin_client.post("/grmu_branch/config-import", files={
+            "file": ("b.json", content, "application/json")})
+        assert resp.status_code == 400 and "не читається як JSON" in resp.json()["detail"]
+    # asyncio is one module for everybody: count only the endpoint's own calls.
+    assert len([f for f in calls if "import_branch_config" in f.__qualname__]) == 2
+
+
+@pytest.mark.parametrize("kind", ["list", "object"])
+async def test_a_deep_file_is_a_400_on_any_python(admin_client, branch, lenient_json, kind):  # noqa: F811
+    lenient_json["answer"] = await _export(admin_client, branch["id"])
+    resp = await admin_client.post("/grmu_branch/config-import", files={
+        "file": ("b.json", _deep(kind, 5000).encode(), "application/json")})
+    assert resp.status_code == 400 and "надто глибока" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("field", ["decisions", "lumg_map"])
+async def test_deep_form_fields_are_a_400(admin_client, branch, lenient_json, field):  # noqa: F811
+    file = json.dumps(await _export(admin_client, branch["id"])).encode()
+    lenient_json["answer"] = json.loads(file)
+    resp = await admin_client.post(
+        "/grmu_branch/config-import", data={field: _deep("object", 65)},
+        files={"file": ("b.json", file, "application/json")})
+    assert resp.status_code == 400 and "надто глибока" in resp.json()["detail"]
+
+
 async def test_deep_and_unprintable_notes(admin_client, branch):  # noqa: F811
     """Not read, but repeated in the report."""
     deep = value = {}

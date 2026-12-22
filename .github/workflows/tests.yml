@@ -45,7 +45,10 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.12'
+        # What production runs: python:3.11-slim in Dockerfile and
+        # updater/Dockerfile. Tests on another version pass or fail on
+        # behaviour the server does not have.
+        python-version: '3.11'
         cache: pip
 
     - name: Install dependencies
