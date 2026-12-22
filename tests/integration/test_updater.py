@@ -32,6 +32,22 @@ async def _mark_stale():
         await session.commit()
 
 
+@pytest_asyncio.fixture
+async def active_path(update_job_row):
+    """An update by hand is refused without one (see test_update_reasons)."""
+    from backend.db.models import GrmuBranch, Lumg, LumgDataPath
+
+    async with async_session_factory() as session:
+        branch = GrmuBranch(name="Філія")
+        session.add(branch)
+        await session.flush()
+        lumg = Lumg(name="ЛУМГ", branch_id=branch.id)
+        session.add(lumg)
+        await session.flush()
+        session.add(LumgDataPath(lumg_id=lumg.id, path="/data/lumg", active=True))
+        await session.commit()
+
+
 class TestUpdateJobLock:
     async def test_acquire_and_duplicate_guard(self, update_job_row):
         assert await update_job_lock.acquire() is not None
@@ -145,7 +161,7 @@ class TestUpdateJobLock:
 
 class TestUpdateEndpoints:
     async def test_update_data_runs_mocked_job(
-        self, admin_client, update_job_row, mocker
+        self, admin_client, active_path, mocker
     ):
         called = mocker.AsyncMock()
         mocker.patch("backend.api.endpoints.root_ep.update_hostlibs", called)
@@ -158,7 +174,7 @@ class TestUpdateEndpoints:
         status = (await admin_client.get("/update_data/status")).json()
         assert status["status"] == "done"
 
-    async def test_update_data_429_when_running(self, admin_client, update_job_row):
+    async def test_update_data_429_when_running(self, admin_client, active_path):
         assert await update_job_lock.acquire() is not None
         resp = await admin_client.post("/update_data/")
         assert resp.status_code == 429

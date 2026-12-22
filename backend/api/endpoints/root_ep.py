@@ -8,6 +8,7 @@ from backend.db.engine import get_session
 from backend.db.preload_db.preload_db import preload_db
 from backend.hl_engine.main import update_hostlibs, update_direct
 from backend.hl_engine import update_job_lock
+from backend.services import hostlib_update
 from utils.logger import logger_setup
 
 
@@ -88,9 +89,18 @@ class RootRouter:
     async def _run_job(self, work, token: str | None = None) -> None:
         await update_job_lock.run_job(work, token)
 
+    @staticmethod
+    async def _check(check) -> None:
+        """Before the lock: what cannot run is not started."""
+        try:
+            await check
+        except hostlib_update.UpdateRefused as e:
+            raise HTTPException(status_code=e.status_code, detail=e.detail)
+
     # ── Endpoints ─────────────────────────────────────────────────────────────
 
     async def update_data(self, background_tasks: BackgroundTasks):
+        await self._check(hostlib_update.check_update())
         token = await self._acquire()
         if not token:
             raise HTTPException(
@@ -105,6 +115,7 @@ class RootRouter:
         return await self._read()
 
     async def update_data_for_lumg(self, lumg_id: int, background_tasks: BackgroundTasks):
+        await self._check(hostlib_update.check_update(lumg_id))
         token = await self._acquire(lumg_id=lumg_id)
         if not token:
             raise HTTPException(
@@ -119,6 +130,7 @@ class RootRouter:
         return await self._read()
 
     async def update_data_direct(self, body: DirectUpdateBody, background_tasks: BackgroundTasks):
+        await self._check(hostlib_update.check_direct(body.lumg_id, body.path))
         token = await self._acquire(lumg_id=body.lumg_id)
         if not token:
             raise HTTPException(

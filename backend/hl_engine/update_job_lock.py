@@ -16,6 +16,7 @@ import uuid
 from typing import Awaitable, Callable
 
 import sqlalchemy as sa
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.db.engine import async_session_factory
 
@@ -27,6 +28,38 @@ HEARTBEAT_SEC = 1.5
 # may take it over, and /status reports it as an error instead of a stuck "running".
 # Generous so that a legitimately long update is never mistaken for a dead one.
 STALE_SECONDS = 300
+#: Where in `progress` the reasons are kept, {lumg_id: text}, beside the
+#: per-LUMG states: the JSON column carries both, and /status gives them out
+#: apart, as `lumgs` and `lumg_errors`.
+ERRORS_KEY = "_errors"
+#: The length of update_job.error.
+_ERROR_LENGTH = 2000
+
+
+def outcome(progress: dict) -> tuple[str, str | None]:
+    """The job's final status from what its LUMGs came to: "done" when every
+    one was read and nothing is said about any; "error" when every one
+    failed; "partial" otherwise. With a short summary for `error`."""
+    said = progress.get(ERRORS_KEY) or {}
+    states = {str(k): v for k, v in progress.items() if k != ERRORS_KEY}
+    bad = [k for k, v in states.items() if v == "error"]
+    if not bad and not said:
+        return "done", None
+    status_ = "error" if states and len(bad) == len(states) else "partial"
+    if bad:
+        summary = f"Не оновлено ЛУМГ: {len(bad)} з {len(states)}."
+        reasons = {said.get(k) for k in bad}
+        if len(reasons) == 1 and None not in reasons:
+            summary += " " + reasons.pop()
+    else:
+        summary = f"Оновлено із зауваженнями ЛУМГ: {len(said)} з {len(states)}."
+    return status_, summary[:_ERROR_LENGTH]
+
+
+def _split(progress: dict | None) -> tuple[dict, dict]:
+    progress = dict(progress or {})
+    said = progress.pop(ERRORS_KEY, None)
+    return progress, said if isinstance(said, dict) else {}
 
 
 async def acquire(lumg_id: int | None = None) -> str | None:
@@ -119,7 +152,7 @@ async def finalize(
                        OR run_token = CAST(:token AS text))
                 """
             ),
-            {"status": status_, "error": error,
+            {"status": status_, "error": error[:_ERROR_LENGTH] if error else error,
              "progress": json.dumps(progress), "token": token},
         )
         await session.commit()
@@ -146,8 +179,9 @@ async def read() -> dict:
 
     if row is None:
         return {"status": "idle", "started_at": None, "finished_at": None,
-                "error": None, "lumg_id": None, "lumgs": {}}
+                "error": None, "lumg_id": None, "lumgs": {}, "lumg_errors": {}}
 
+    lumgs, said = _split(row["progress"])
     if row["is_stale"]:
         return {
             "status": "error",
@@ -155,7 +189,8 @@ async def read() -> dict:
             "finished_at": row["finished_at"],
             "error": "Оновлення перервано (процес зупинився)",
             "lumg_id": row["lumg_id"],
-            "lumgs": row["progress"] or {},
+            "lumgs": lumgs,
+            "lumg_errors": said,
         }
 
     return {
@@ -164,7 +199,8 @@ async def read() -> dict:
         "finished_at": row["finished_at"],
         "error": row["error"],
         "lumg_id": row["lumg_id"],
-        "lumgs": row["progress"] or {},
+        "lumgs": lumgs,
+        "lumg_errors": said,
     }
 
 
@@ -174,7 +210,10 @@ async def run_job(
     """Run `work(session, progress)` with a heartbeat that flushes progress to the
     DB and records the terminal state. The lock must already be acquired, and
     `token` is what acquire() returned — without it this run cannot prove the
-    lock is still its own."""
+    lock is still its own.
+
+    The final status is the work's own (see outcome): an update that read
+    nothing for some LUMG is not "done". An exception makes it "error"."""
     progress: dict = {}
     stop = asyncio.Event()
 
@@ -194,8 +233,12 @@ async def run_job(
     try:
         async with async_session_factory() as session:
             await work(session, progress)
+        result_status, error = outcome(progress)
     except Exception as e:
-        result_status, error = "error", str(e) or e.__class__.__name__
+        result_status = "error"
+        # Not the statement nor its values: they would reach the screen.
+        error = (f"Помилка бази даних ({e.__class__.__name__})"
+                 if isinstance(e, SQLAlchemyError) else str(e) or e.__class__.__name__)
         logger.error(f"Update job failed: {e}", exc_info=True)
     finally:
         stop.set()
