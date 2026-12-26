@@ -45,6 +45,10 @@ MANIFEST
 # mail filters strike out. Only the current one is kept in the tree.
 !/backend/data/agent/
 !/backend/data/agent/hlv-poller-*.zip
+# The Android app, for the same reason. Only the current release build, signed
+# with the release key: a debug build would not update to it.
+!/backend/data/app/
+!/backend/data/app/hlviewer-*.apk
 
 # Shipped dictionary, not operational data: the accidents report reads it to
 # turn DPD's event keys into wording we control.
