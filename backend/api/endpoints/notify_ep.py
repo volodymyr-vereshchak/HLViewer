@@ -5,6 +5,8 @@ GET/PUT /notify/settings       — the signed-in user's own alarms and lines
 GET     /notify/summary        — alarms by type and line
 GET     /notify/cases          — cases of one alarm on one line
 GET     /notify/state          — the phone's background check
+GET     /notify/app, /notify/app/download
+                               — the Android app itself, for any signed-in user
 GET/POST /notify/alarms, GET/PATCH /notify/alarms/{id}
                                — the preset, admin only, reads included
 
@@ -16,7 +18,7 @@ user's choice: the user comes from the session and from nowhere else.
 """
 from typing import Annotated, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,10 +33,12 @@ from backend.db.models.notify_model import (
     END_CODE_OFFSET, NotifyAlarmCreate, NotifyAlarmRead, NotifyAlarmUpdate,
 )
 from backend.services import integrity_messages, notify_service
+from backend.services.app_package import find_app, read_app
 from backend.services.notify_service import (
     MAX_ID, CasesOut, Id, NotAllowed, Period, SettingsIn, SettingsOut, StateOut, StateSame,
     SummaryOut, Viewer, Whose,
 )
+from backend.settings import backend_settings
 
 router = APIRouter(prefix="/notify", tags=["notify"], dependencies=[Depends(get_current_user)])
 
@@ -112,6 +116,46 @@ async def get_state(
     server cannot read, the present state comes with nothing new in it. What
     the phone has to do with the answer: notify_service.StateOut."""
     return await notify_service.state(session, who, since)
+
+
+# ─── The Android app ──────────────────────────────────────────────────────────
+# Plain functions: they read files, so they run in a thread. Nothing the client
+# sends has a part in which file that is.
+
+
+class AppOut(BaseModel):
+    version: str
+    size: int
+    sha256: str
+    file_name: str
+
+
+NO_APP = "Застосунок для Android не завантажено на сервер"
+
+
+@router.get("/app", response_model=AppOut)
+def get_app():
+    found = find_app(backend_settings["APP_DIST_DIR"])
+    if found is None:
+        raise HTTPException(status_code=404, detail=NO_APP)
+    return AppOut(**vars(found))
+
+
+@router.get("/app/download", response_class=Response)
+def download_app():
+    found = read_app(backend_settings["APP_DIST_DIR"])
+    if found is None:
+        raise HTTPException(status_code=404, detail=NO_APP)
+    name, content = found
+    return Response(
+        content,
+        media_type="application/vnd.android.package-archive",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ─── The preset ───────────────────────────────────────────────────────────────

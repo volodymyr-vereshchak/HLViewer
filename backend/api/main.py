@@ -224,10 +224,13 @@ async def lifespan(application: FastAPI):
 class StreamAwareGZipMiddleware(GZipMiddleware):
     """GZip everything except the NDJSON progress stream: gzip accumulates the
     tiny event lines in its compression buffer, so the browser would receive
-    every progress event in one burst at the end instead of live."""
+    every progress event in one burst at the end instead of live. And the
+    Android app: it is compressed already, and the phone needs its length."""
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope["path"].endswith("/enterprise/volumes/stream"):
+        if scope["type"] == "http" and scope["path"].endswith(
+            ("/enterprise/volumes/stream", "/notify/app/download")
+        ):
             await self.app(scope, receive, send)
             return
         await super().__call__(scope, receive, send)

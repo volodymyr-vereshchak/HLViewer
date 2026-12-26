@@ -36,6 +36,8 @@ backend_settings = {
     # panel. A build artifact, not source: put it here on the server the same
     # way the frontend build is put in place.
     "AGENT_DIST_DIR": os.getenv("AGENT_DIST_DIR", "backend/data/agent"),
+    # The Android app, hlviewer-<version>.apk, for download by any user.
+    "APP_DIST_DIR": os.getenv("APP_DIST_DIR", "backend/data/app"),
     # One file per site with the log of its last GSM poll. The live log is in
     # the database and is wiped by the next session; this is what the question
     # "what did the last call do" is answered from.
