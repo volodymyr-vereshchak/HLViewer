@@ -40,6 +40,7 @@ from backend.api.endpoints import config_ep
 from backend.api.endpoints import logs_ep
 from backend.api.endpoints import weather_ep
 from backend.api.endpoints import grs_model_ep
+from backend.api.endpoints import notify_ep
 from backend.api.endpoints import polling_ep
 from backend.api.endpoints import polling_agent_ep
 from backend.api.endpoints import system_update_ep
@@ -294,14 +295,18 @@ _ADMIN_PATH_MARKERS = (
     "scan-eis",
     # Repository settings and update logs: what runs on this server and how.
     "system-update",
+    # The preset of alarms with its device codes. What users need of it comes
+    # with their own settings.
+    "notify/alarms",
 )
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # Writes a signed-in NON-admin may make. The default is that every write needs
-# the admin role, which is right for settings and wrong for exactly one thing:
-# asking for an out-of-turn poll. The person who notices a meter has gone quiet
-# is rarely the person with the admin role, and making them find one would mean
-# the request simply never gets made. This is an exception to "must be admin",
+# the admin role, which is right for settings and wrong for two things. One is
+# the person's own choice of alarms. The other is asking for an out-of-turn
+# poll: the person who notices a meter has gone quiet is rarely the person with
+# the admin role, and making them find one would mean the request simply never
+# gets made. This is an exception to "must be admin",
 # not to "must be signed in" — the session check above has already run.
 _USER_WRITE_PATTERNS = (
     re.compile(r"^/polling/devices/\d+/poll$"),
@@ -311,6 +316,9 @@ _USER_WRITE_PATTERNS = (
     # poll on the same screen, a GET, was open to everyone.
     re.compile(r"^/polling/enterprises/\d+/poll$"),
     re.compile(r"^/polling/enterprises/\d+/poll/cancel$"),
+    # Which alarms and lines a person follows. The route takes the person from
+    # the session, so it can change nobody else's choice.
+    re.compile(r"^/notify/settings$"),
 )
 
 
@@ -422,3 +430,4 @@ app.include_router(polling_agent_ep.router)
 app.include_router(system_update_ep.router)
 app.include_router(weather_ep.router)
 app.include_router(grs_model_ep.router)
+app.include_router(notify_ep.router)

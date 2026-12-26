@@ -27,9 +27,12 @@ from backend.services.config_transfer.bundle import scalars
 from backend.settings import backend_settings
 
 #: Rows that are part of their parent and go with it. A reference from any
-#: other table, one added later included, keeps the row.
+#: other table, one added later included, keeps the row. That somebody follows
+#: the alarms of a ЛУМГ or a line is no reason to keep it either: the choice
+#: goes with the cascade, the user's other choices stay.
 OWN_PARTS = {
-    "lumg": {"lumg_data_path", "lumg_eis_code"},
+    "lumg": {"lumg_data_path", "lumg_eis_code", "notify_user_scope"},
+    "gas_volume_line": {"notify_user_scope"},
     "dpd_line": {"dpd_line_device", "dpd_line_job"},
     "virtual_line": {"virtual_line_member"},
     "gas_route": {"gas_route_member"},

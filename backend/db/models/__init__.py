@@ -177,3 +177,12 @@ from .config_transfer_model import (
     CONFIG_UID_ENTITY_TYPES,
     ConfigUidAlias,
 )
+
+# Alarm notifications (backend/db/models/notify_model.py). Same reason.
+from .notify_model import (
+    NotifyAlarm,
+    NotifyAlarmCode,
+    NotifyUserAlarm,
+    NotifyUserScope,
+    NotifyUserSettings,
+)

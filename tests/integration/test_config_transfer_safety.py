@@ -18,7 +18,7 @@ from backend.db.models.enterprise_model import DpdDevice, Enterprise, Enterprise
 from backend.db.models.grmu_branch_model import BranchDataPath, VirtualLine, VirtualLineMember
 from backend.db.models.grs_model_model import GrsStation, GrsStationLine
 from backend.db.models.line_model import Line
-from backend.db.models.lumg_model import LumgDataPath
+from backend.db.models.lumg_model import Lumg, LumgDataPath
 from backend.db.models.polling_model import PollDevice
 from backend.db.models.weather_model import WeatherPoint, WeatherPointLine
 from tests.integration.test_branch_config_transfer import (  # noqa: F401 (fixture)
@@ -335,6 +335,30 @@ async def test_lines_in_weather_and_grs_groups_are_in_use(
     undone = await _undo(admin_client, branch["id"], report["snapshot_id"])
     assert undone["applied"] and undone["local_only"]["gas_volume_line"] == ["Нова"]
     assert await _get(Line, line.id) is not None
+
+
+async def test_followed_alarms_do_not_keep_a_lumg_or_a_line(
+    admin_client, branch  # noqa: F811
+):
+    """What users follow goes with the row; the rest of their choice stays."""
+    file = await _export(admin_client, branch["id"])
+    lumg = file["lumgs"][0]
+    lines = lumg["calcs"][0]["lines"]
+    lines.append({**lines[0], "uid": str(uuid.uuid4()), "line": 9, "name": "Нова"})
+    file["lumgs"].append({**lumg, "uid": str(uuid.uuid4()), "name": "Новий ЛУМГ",
+                          "calcs": [], "eis_codes": [], "data_paths": []})
+    report = await _done(admin_client, file)
+    [line] = await _all(Line, Line.name == "Нова")
+    [made] = await _all(Lumg, Lumg.name == "Новий ЛУМГ")
+    resp = await admin_client.put("/notify/settings", json={"scope": {
+        "branch_ids": [branch["id"]], "lumg_ids": [made.id], "line_ids": [line.id]}})
+    assert resp.status_code == 200, resp.text
+    undone = await _undo(admin_client, branch["id"], report["snapshot_id"])
+    assert undone["applied"]
+    assert (undone["removed"]["lumg"], undone["removed"]["gas_volume_line"]) == (1, 1)
+    assert await _get(Line, line.id) is None and await _get(Lumg, made.id) is None
+    scope = (await admin_client.get("/notify/settings")).json()["scope"]
+    assert scope == {"branch_ids": [branch["id"]], "lumg_ids": [], "line_ids": []}
 
 
 async def test_undo_keeps_a_created_point_that_shows_an_archive(
