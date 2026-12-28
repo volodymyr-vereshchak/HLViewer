@@ -14,8 +14,8 @@
 - `6-1b-cfg-mapping.png` — Шляхи даних: Конфіг імен, перегляд CFG, маппінг ЛУМГ
 - `6-2a-calcs.png` — Обчислювачі (редагування назви/типу)
 - `6-2b-lines-config.png` — Конфігурація ліній
-- `7-1-dpd-credentials.png` — DPD Креденшали
-- `7-2-enterprises.png` — Промисловість (панель Excel + таблиця)
+- `7-1-dpd-credentials.png` — Доступ ДПД
+- `7-2-enterprises.png` — Підприємства (панель Excel + таблиця)
 
 ## Для `user-guide.md`
 
